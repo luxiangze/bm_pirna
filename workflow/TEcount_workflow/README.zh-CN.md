@@ -25,9 +25,38 @@ nextflow run workflow/TEcount_workflow \
   --outdir work/tecount_workflow/rnps1_check -resume
 ```
 
-样本表的输入路径相对样本表所在目录，也可用绝对路径；如果把示例表移到别处，请相应调整其中的路径。每行只能填写 `bam` 或同时填写 `fastq_1`、`fastq_2`（双端 gzip FASTQ）。BAM 必须让同一 read 的比对记录相邻，例如此流程生成的 STAR `Aligned.out.bam`；不要直接传入按坐标排序的 BAM。
+样本表的输入路径相对样本表所在目录（或远程前缀），也可用绝对路径或远程对象存储 URI（如 `s3://...`）；如果把示例表移到别处，请相应调整其中的路径。每行只能填写 `bam` 或同时填写 `fastq_1`、`fastq_2`（双端 gzip FASTQ）。也兼容 `nf-core/rnaseq` 风格的纯 FASTQ 样本表（如 `sample,fastq_1,fastq_2,strandedness`，不含 `bam` 列），多余列如 `strandedness` 会自动忽略。BAM 必须让同一 read 的比对记录相邻，例如此流程生成的 STAR `Aligned.out.bam`；不要直接传入按坐标排序的 BAM。
 
-参考文件默认取自仓库的 `reference/`，可用 `--star_index`、`--gene_gtf`、`--te_gtf` 覆盖。若原 `reference/STARIndex` 链接已失效，传 `--star_index /path/to/star_index` 指向可用索引。`--te_gff` 会用仓库现有脚本转换 HiTE GFF，并优先于 `--te_gtf`。命令行传入的参考路径相对启动目录解析。
+参考文件默认取自仓库的 `reference/`，可用 `--star_index`、`--gene_gtf`、`--te_gtf` 覆盖。若原 `reference/STARIndex` 链接已失效，传 `--star_index /path/to/star_index` 指向可用索引。`--te_gff` 会用仓库现有脚本转换 HiTE GFF，并优先于 `--te_gtf`。命令行传入的参考路径相对启动目录解析。样本表中的 `fastq_1`、`fastq_2`、`bam` 以及 `--samplesheet`、`--star_index`、`--gene_gtf`、`--te_gtf`、`--te_gff`、`--outdir` 均支持 `s3://` 等 Nextflow 远程 URI；`--tecount_image` 必须为本地 `.sif` 文件。
+
+## S3 / 对象存储支持（如 RustFS、MinIO）
+
+与 `nf-core/rnaseq` 相同，当输入或输出使用 `s3://` 路径时，Nextflow 会自动加载 `nf-amazon` 插件并将远程文件拉取（stage）到 `-work-dir` 中运行。在 `~/.nextflow/config` 中配置凭据，或通过 `-c s3.config` 传入自定义配置（切勿将真实密钥提交到代码仓库）：
+
+```groovy
+aws {
+    accessKey = '<YOUR_ACCESS_KEY>'
+    secretKey = '<YOUR_SECRET_KEY>'
+    region    = 'us-east-1'
+    client {
+        endpoint        = 'http://10.25.0.1:9000'
+        pathStyleAccess = true
+    }
+}
+```
+
+兼容 `nf-core/rnaseq` 格式的 S3 样本表示例：
+
+```csv
+sample,fastq_1,fastq_2,strandedness
+Mi-2,s3://pirna-rawdata/piRNA_single_knock_down/RNA-seq_2025-08-30_3samples/CleanData/miRNA-M2_1.clean.fq.gz,s3://pirna-rawdata/piRNA_single_knock_down/RNA-seq_2025-08-30_3samples/CleanData/miRNA-M2_2.clean.fq.gz,unstranded
+```
+
+```bash
+nextflow -c s3.config run workflow/TEcount_workflow \
+  --samplesheet s3_samplesheet.csv \
+  --merge -resume
+```
 
 ## 输出和验证
 
