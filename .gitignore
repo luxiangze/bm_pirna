@@ -16,6 +16,11 @@
 # workflow
 /workflow/*
 !workflow/rnasplicing/
+!workflow/TEcount_workflow/
+workflow/TEcount_workflow/.nextflow/
+workflow/TEcount_workflow/.nextflow.log*
+workflow/TEcount_workflow/work/
+workflow/TEcount_workflow/results/
 !workflow/RNA-seq_workflow/
 workflow/RNA-seq_workflow/*
 !workflow/RNA-seq_workflow/nf-params.json
