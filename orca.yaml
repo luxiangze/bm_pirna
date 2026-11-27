@@ -1,0 +1,4 @@
+worktree:
+  sharedDirectories:
+    - data/raw
+    - data/external
