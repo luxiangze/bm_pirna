@@ -2,3 +2,5 @@ worktree:
   sharedDirectories:
     - data/raw
     - data/external
+    - data/interim
+    - data/processed
