@@ -17,28 +17,85 @@ process CONVERT_TE_GFF {
 process STAR_ALIGN {
     tag "${sample}"
     cpus params.star_cpus
-    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/STAR/${sample}" }, mode: 'copy', overwrite: true, failOnError: true
+    maxForks params.star_max_forks
+    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/STAR/${sample}" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
 
     input:
-    tuple val(sample), val(rowIndex), path('R1.fastq.gz'), path('R2.fastq.gz'), path('star_index')
+    tuple val(sample), val(rowIndex), val(read1_spec), val(read1_remote), val(read2_spec), val(read2_remote), path('star_index')
 
     output:
     tuple val(sample), val(rowIndex), path('Aligned.out.bam'), emit: bam
     path 'Log*.out', emit: logs
 
     script:
+    def r1RemoteFlag = read1_remote ? '1' : '0'
+    def r2RemoteFlag = read2_remote ? '1' : '0'
     """
+    mkdir -p _raw_fastq
+    # Always delete downloaded remote FASTQs on exit, failure, or cancellation.
+    trap 'rm -rf _raw_fastq' EXIT
+
+    RC_BIN=""
+    if [[ '${r1RemoteFlag}' == '1' || '${r2RemoteFlag}' == '1' ]]; then
+        if command -v '${params.rc_bin}' >/dev/null 2>&1; then
+            RC_BIN="\$(command -v '${params.rc_bin}')"
+        elif [[ -x "\${HOME}/.local/bin/rc" ]]; then
+            RC_BIN="\${HOME}/.local/bin/rc"
+        else
+            echo "ERROR: rc binary '${params.rc_bin}' not found in PATH or \${HOME}/.local/bin/rc" >&2
+            exit 1
+        fi
+    fi
+
+    fetch_rc() {
+        local src="\$1"
+        local dest="\$2"
+        local max_attempts=${params.download_retries}
+        local attempt=1
+        while [[ \$attempt -le \$max_attempts ]]; do
+            rm -f "\$dest"
+            if "\$RC_BIN" --no-progress -q get "\$src" "\$dest" && [[ -s "\$dest" ]]; then
+                return 0
+            fi
+            rm -f "\$dest"
+            if [[ \$attempt -lt \$max_attempts ]]; then
+                echo "WARN: rc download failed (attempt \${attempt}/\${max_attempts}) for \${src}; retrying..." >&2
+                sleep \$((attempt * 5))
+            fi
+            attempt=\$((attempt + 1))
+        done
+        echo "ERROR: failed to download \${src} after \${max_attempts} attempts" >&2
+        return 1
+    }
+
+    if [[ '${r1RemoteFlag}' == '1' ]]; then
+        fetch_rc '${read1_spec}' _raw_fastq/R1.fastq.gz
+        R1_PATH="_raw_fastq/R1.fastq.gz"
+    else
+        R1_PATH='${read1_spec}'
+    fi
+
+    if [[ '${r2RemoteFlag}' == '1' ]]; then
+        fetch_rc '${read2_spec}' _raw_fastq/R2.fastq.gz
+        R2_PATH="_raw_fastq/R2.fastq.gz"
+    else
+        R2_PATH='${read2_spec}'
+    fi
+
     STAR --runThreadN ${task.cpus} --genomeDir star_index \\
-        --readFilesIn R1.fastq.gz R2.fastq.gz --readFilesCommand zcat \\
+        --readFilesIn "\$R1_PATH" "\$R2_PATH" --readFilesCommand zcat \\
         --outFilterMultimapNmax 100 --winAnchorMultimapNmax 100 \\
         --outSAMtype BAM Unsorted
+
+    rm -rf _raw_fastq
     """
 }
 
 process TE_COUNT {
     tag "${sample}"
+    maxForks params.tecount_max_forks
     container { image ?: null }
-    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/TEcount" }, mode: 'copy', overwrite: true, failOnError: true
+    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/TEcount" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
 
     input:
     tuple val(sample), val(rowIndex), path('sample.bam')
@@ -59,7 +116,7 @@ process TE_COUNT {
 }
 
 process MERGE_COUNTS {
-    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/TEcount" }, mode: 'copy', overwrite: true, failOnError: true
+    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/TEcount" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
 
     input:
     tuple val(samples), path(tables)
@@ -119,6 +176,133 @@ workflow {
         remote ? path : path.toRealPath()
     }
 
+    def findExistingParent
+    findExistingParent = { p ->
+        if (p == null) {
+            return null
+        }
+        java.nio.file.Files.exists(p) ? p : findExistingParent.call(p.parent)
+    }
+
+    def allowedPublishModes = ['link', 'copy', 'symlink', 'rellink', 'move'] as Set
+    def publishMode = params.publish_dir_mode ? params.publish_dir_mode.toString().trim() : ''
+    if (!(publishMode in allowedPublishModes)) {
+        error "Invalid --publish_dir_mode '${params.publish_dir_mode}'. Allowed values: ${allowedPublishModes.sort().join(', ')}."
+    }
+    if ((params.star_max_forks as int) < 1) {
+        error "Invalid --star_max_forks '${params.star_max_forks}': must be >= 1."
+    }
+    if ((params.tecount_max_forks as int) < 1) {
+        error "Invalid --tecount_max_forks '${params.tecount_max_forks}': must be >= 1."
+    }
+    if ((params.download_retries as int) < 1) {
+        error "Invalid --download_retries '${params.download_retries}': must be >= 1."
+    }
+
+    if (!params.outdir || !params.outdir.toString().trim()) {
+        error 'Specify a valid --outdir.'
+    }
+    def outdirRaw = params.outdir.toString().trim()
+    if (publishMode == 'link') {
+        if (outdirRaw ==~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\/.+/) {
+            error "--publish_dir_mode link cannot be used with a remote --outdir (${outdirRaw}); pass --publish_dir_mode copy."
+        }
+        def outPath = resolvePath.call(launchDir, outdirRaw).toAbsolutePath().normalize()
+        def outProbe = findExistingParent.call(outPath)
+        def workProbe = findExistingParent.call(workflow.workDir.toAbsolutePath().normalize())
+        if (outProbe != null && workProbe != null &&
+                java.nio.file.Files.getFileStore(outProbe) != java.nio.file.Files.getFileStore(workProbe)) {
+            error "--publish_dir_mode link requires workDir (${workflow.workDir}) and --outdir (${outPath}) to be on the same filesystem; pass --publish_dir_mode copy or place both on the same filesystem."
+        }
+    }
+
+    def defaultRcAlias = params.rc_alias ? params.rc_alias.toString().trim() : ''
+    if (!defaultRcAlias || defaultRcAlias.contains("'") || defaultRcAlias.contains('/')) {
+        error "Invalid --rc_alias: ${params.rc_alias}"
+    }
+    def rcAliasSet = params.rc_aliases.toString().split(',').collect { it.trim() }.findAll { it } as Set
+    rcAliasSet.add(defaultRcAlias)
+
+    def rcBin = params.rc_bin ? params.rc_bin.toString().trim() : ''
+    if (!rcBin || rcBin.contains("'")) {
+        error "Invalid --rc_bin: ${params.rc_bin}"
+    }
+
+    def resolvedCheckRcBin = null
+    def checkRemoteObject = { spec, label ->
+        if (!resolvedCheckRcBin) {
+            def homeRc = "${System.getProperty('user.home')}/.local/bin/rc"
+            def candidates = rcBin.contains('/') ? [rcBin] : [rcBin, homeRc]
+            resolvedCheckRcBin = candidates.find { cand ->
+                try {
+                    def probe = new ProcessBuilder([cand, '--version']).redirectErrorStream(true).start()
+                    probe.inputStream.getText('UTF-8')
+                    probe.waitFor() == 0
+                } catch (IOException ignored) {
+                    false
+                }
+            }
+            if (!resolvedCheckRcBin) {
+                error "Cannot find working rc binary (${rcBin}) for --check_remote."
+            }
+        }
+        def proc = new ProcessBuilder([resolvedCheckRcBin, 'stat', spec]).redirectErrorStream(true).start()
+        def outText = proc.inputStream.getText('UTF-8').trim()
+        def exitCode = proc.waitFor()
+        if (exitCode != 0) {
+            error "${label} remote object check failed for '${spec}': ${outText}"
+        }
+    }
+
+    def resolveFastqSpec = { base, rawValue, label ->
+        if (!rawValue || !rawValue.toString().trim()) {
+            error "${label} is not specified."
+        }
+        def raw = rawValue.toString().trim()
+        if (raw.contains("'") || raw.contains('\n') || raw.contains('\r')) {
+            error "${label} contains unsupported characters: ${raw}"
+        }
+
+        if (raw.startsWith('s3://')) {
+            def body = raw.substring(5).replaceFirst('^/+', '')
+            def slashIdx = body.indexOf('/')
+            if (slashIdx <= 0 || slashIdx == body.length() - 1) {
+                error "${label}: invalid S3 URI '${raw}', expected s3://<bucket>/<key>."
+            }
+            def rcSpec = "${defaultRcAlias}/${body}"
+            if (params.check_remote) {
+                checkRemoteObject.call(rcSpec, label)
+            }
+            return [spec: rcSpec, isRemote: true]
+        }
+
+        if (raw ==~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\/.+/) {
+            error "${label}: unsupported remote URI '${raw}'. On-demand FASTQ download supports local files, s3://<bucket>/<key>, or rc alias paths (${rcAliasSet.sort().join(', ')})."
+        }
+
+        def firstSlash = raw.indexOf('/')
+        if (!raw.startsWith('/') && firstSlash > 0) {
+            def prefix = raw.substring(0, firstSlash)
+            if (prefix in rcAliasSet) {
+                def parts = raw.split('/', -1).findAll { it }
+                if (parts.size() < 3) {
+                    error "${label}: invalid rc object path '${raw}', expected <alias>/<bucket>/<key>."
+                }
+                if (params.check_remote) {
+                    checkRemoteObject.call(raw, label)
+                }
+                return [spec: raw, isRemote: true]
+            }
+        }
+
+        def localPath = checkedPath.call(base, raw, label, false, '', false)
+        def localSpec = localPath.toString()
+        if (localSpec.contains("'") || localSpec.contains('\n') || localSpec.contains('\r')) {
+            error "${label} resolved path contains unsupported characters: ${localSpec}"
+        }
+        return [spec: localSpec, isRemote: false]
+    }
+
     if (!params.samplesheet) {
         error 'Specify --samplesheet (see samplesheet.example.csv).'
     }
@@ -140,8 +324,7 @@ workflow {
         teGtf = channel.value(checkedPath.call(launchDir, params.te_gtf, 'TE GTF'))
     }
 
-    // Parse and validate rows eagerly so `-preview` checks every local and remote
-    // samplesheet path before launching tasks (matching nf-core/rnaseq behavior).
+    // Parse and validate rows eagerly so `-preview` checks samplesheet paths before execution.
     def rows = sheet.splitCsv(header: true, strip: true, quote: '"')
     if (!rows) {
         error 'Samplesheet has no samples.'
@@ -159,16 +342,18 @@ workflow {
         if (!row.bam && row.fastq_1 && row.fastq_2) {
             starIndex = starIndex ?: checkedPath.call(launchDir, params.star_index, 'STAR index', true,
                 '. Use --star_index to specify a valid index directory.')
-            def read1 = checkedPath.call(sheetBase, row.fastq_1, "${sample} FASTQ 1")
-            def read2 = checkedPath.call(sheetBase, row.fastq_2, "${sample} FASTQ 2")
-            if (read1 == read2) {
+            def read1 = resolveFastqSpec.call(sheetBase, row.fastq_1, "${sample} FASTQ 1")
+            def read2 = resolveFastqSpec.call(sheetBase, row.fastq_2, "${sample} FASTQ 2")
+            if (read1.spec == read2.spec) {
                 error "${sample}: fastq_1 and fastq_2 must reference different files."
             }
             return [
                 sample,
                 rowIndex,
-                read1,
-                read2,
+                read1.spec,
+                read1.isRemote,
+                read2.spec,
+                read2.isRemote,
                 starIndex
             ]
         }
@@ -178,7 +363,7 @@ workflow {
     samples = channel.fromList(parsedSamples)
         .branch { row ->
             bam: row.size() == 3
-            fastq: row.size() == 5
+            fastq: row.size() == 7
         }
 
     aligned = STAR_ALIGN(samples.fastq)
