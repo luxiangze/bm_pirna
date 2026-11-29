@@ -21,6 +21,11 @@ workflow/TEcount_workflow/.nextflow/
 workflow/TEcount_workflow/.nextflow.log*
 workflow/TEcount_workflow/work/
 workflow/TEcount_workflow/results/
+!workflow/smrna_pirna_workflow/
+workflow/smrna_pirna_workflow/.nextflow/
+workflow/smrna_pirna_workflow/.nextflow.log*
+workflow/smrna_pirna_workflow/work/
+workflow/smrna_pirna_workflow/results/
 !workflow/RNA-seq_workflow/
 workflow/RNA-seq_workflow/*
 !workflow/RNA-seq_workflow/nf-params.json

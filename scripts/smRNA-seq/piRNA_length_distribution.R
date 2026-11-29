@@ -10,30 +10,85 @@
 #' @date 2025-01-23
 
 # Load required packages
-library(here)
+library(optparse)
 library(tidyverse)
 library(ggplot2)
 library(patchwork)
 
-# Define file paths
-DATA_DIR <- here()
-PIRNA_STATS_DIR <- file.path(DATA_DIR, "data/processed/sugp1_smRNA-seq_20260822/transposon_dedrived_pirna_stats")
-SAMPLE_MAP_FILE <- file.path(DATA_DIR, "data/external/sample_map.csv")
-FILTER_SUMMARY_FILE <- file.path(DATA_DIR, "data/interim/sugp1_smRNA-seq_20260822/structure_rna_filtered/filtered_read_counts.tsv")
-OUTPUT_DIR <- file.path(DATA_DIR, "data/processed/sugp1_smRNA-seq_20260822/plots")
+DEFAULT_LENGTH_DIST_REL <- "data/processed/sugp1_smRNA-seq_20260822/transposon_dedrived_pirna_stats/length_distribution.tsv"
+DEFAULT_FILTER_SUMMARY_REL <- "data/interim/sugp1_smRNA-seq_20260822/structure_rna_filtered/filtered_read_counts.tsv"
+DEFAULT_SAMPLE_MAP_REL <- "data/external/sample_map.csv"
+DEFAULT_OUTPUT_DIR_REL <- "data/processed/sugp1_smRNA-seq_20260822/plots"
 
-# Create output directory if not exists
-if (!dir.exists(OUTPUT_DIR)) {
-  dir.create(OUTPUT_DIR, recursive = TRUE)
+#' Parse comma-separated output formats
+#'
+#' @param format_str Comma-separated format string (e.g. "png,pdf")
+#' @return Character vector of unique lowercase formats
+parse_formats <- function(format_str) {
+  formats <- str_split(format_str, fixed(","))[[1]] %>%
+    str_trim() %>%
+    str_to_lower()
+  formats <- formats[formats != ""]
+  allowed <- c("png", "pdf")
+  if (length(formats) == 0L || any(!(formats %in% allowed))) {
+    stop("Invalid --format '", format_str, "'. Expected comma-separated values from: png, pdf.")
+  }
+  unique(formats)
+}
+
+#' Parse CLI options with backward-compatible repo defaults
+#'
+#' @return Named list of resolved paths and plotting options
+parse_cli_args <- function() {
+  option_list <- list(
+    make_option("--length-dist", type = "character", default = NULL, dest = "length_dist",
+                help = "Path to length_distribution.tsv"),
+    make_option("--filter-summary", type = "character", default = NULL, dest = "filter_summary",
+                help = "Path to structure_rna_filtered/filtered_read_counts.tsv"),
+    make_option("--sample-map", type = "character", default = NULL, dest = "sample_map",
+                help = "Path to sample_map.csv"),
+    make_option("--output-dir", type = "character", default = NULL, dest = "output_dir",
+                help = "Output directory for TSVs and plots"),
+    make_option("--format", type = "character", default = "png,pdf", dest = "format",
+                help = "Comma-separated output formats: png, pdf [default: %default]"),
+    make_option("--length-min", type = "integer", default = 24L, dest = "length_min",
+                help = "Minimum piRNA length to plot [default: %default]"),
+    make_option("--length-max", type = "integer", default = 35L, dest = "length_max",
+                help = "Maximum piRNA length to plot [default: %default]")
+  )
+
+  opts <- parse_args(OptionParser(option_list = option_list))
+  # Resolve here::here() lazily only when any default path is needed.
+  need_repo_root <- is.null(opts$length_dist) || is.null(opts$filter_summary) ||
+    is.null(opts$sample_map) || is.null(opts$output_dir)
+  repo_root <- if (need_repo_root) here::here() else NULL
+
+  if (is.na(opts$length_min) || is.na(opts$length_max) ||
+      opts$length_min < 1L || opts$length_min > opts$length_max) {
+    stop("Invalid length range: --length-min must be >= 1 and <= --length-max.")
+  }
+
+  list(
+    length_dist = opts$length_dist %||% file.path(repo_root, DEFAULT_LENGTH_DIST_REL),
+    filter_summary = opts$filter_summary %||% file.path(repo_root, DEFAULT_FILTER_SUMMARY_REL),
+    sample_map = opts$sample_map %||% file.path(repo_root, DEFAULT_SAMPLE_MAP_REL),
+    output_dir = opts$output_dir %||% file.path(repo_root, DEFAULT_OUTPUT_DIR_REL),
+    formats = parse_formats(opts$format),
+    length_min = opts$length_min,
+    length_max = opts$length_max
+  )
 }
 
 #' Load data files
 #'
+#' @param length_dist_file Path to length_distribution.tsv
+#' @param filter_summary_file Path to filtered_read_counts.tsv
+#' @param sample_map_file Path to sample_map.csv
 #' @return List containing loaded data frames
-load_data <- function() {
+load_data <- function(length_dist_file, filter_summary_file, sample_map_file) {
   # Load length distribution
   length_dist <- read_tsv(
-    file.path(PIRNA_STATS_DIR, "length_distribution.tsv"),
+    length_dist_file,
     col_types = cols(
       sample = col_character(),
       length = col_integer(),
@@ -43,7 +98,7 @@ load_data <- function() {
 
   # Load filter summary for effective reads (filtered_reads)
   filter_summary <- read_tsv(
-    FILTER_SUMMARY_FILE,
+    filter_summary_file,
     col_types = cols(
       sample = col_character(),
       input_reads = col_integer(),
@@ -53,7 +108,7 @@ load_data <- function() {
   )
 
   # Load sample map
-  sample_map <- read_csv(SAMPLE_MAP_FILE, col_types = cols())
+  sample_map <- read_csv(sample_map_file, col_types = cols())
   required_map_columns <- c("Control_sample", "Treated_sample")
   missing_map_columns <- setdiff(required_map_columns, names(sample_map))
   if (length(missing_map_columns) > 0) {
@@ -283,8 +338,18 @@ run_two_group_test <- function(x, y) {
 #' @param data Data list from load_data()
 #' @param control_group Control group name
 #' @param treated_group Treated group name
-print_significance_per_length <- function(data, control_group, treated_group) {
-  significance_results <- compute_sample_rpm(data) %>%
+print_significance_per_length <- function(
+    data,
+    control_group,
+    treated_group,
+    length_min = 24L,
+    length_max = 35L
+) {
+  significance_results <- compute_sample_rpm(
+    data,
+    length_min = length_min,
+    length_max = length_max
+  ) %>%
     filter(group_name %in% c(control_group, treated_group)) %>%
     group_by(length) %>%
     summarise(
@@ -355,7 +420,13 @@ create_group_styles <- function(control_groups, treated_group) {
 #' @param control_groups Character vector of control group names
 #' @param treated_group Treated group name (e.g., "SUGP1")
 #' @return ggplot object
-plot_length_group <- function(length_dist_df, control_groups, treated_group) {
+plot_length_group <- function(
+    length_dist_df,
+    control_groups,
+    treated_group,
+    length_min = 24L,
+    length_max = 35L
+) {
   group_names <- c(control_groups, treated_group)
   group_labels <- if (length(control_groups) == 1L) {
     c("Control", "Treated")
@@ -422,7 +493,7 @@ plot_length_group <- function(length_dist_df, control_groups, treated_group) {
       panel.background = element_rect(fill = "#FFFFFF", color = "#1D3557", linewidth = 0.3),
       plot.margin      = margin(10, 10, 10, 10)
     ) +
-    scale_x_continuous(breaks = 24:35, limits = c(24, 35)) +
+    scale_x_continuous(breaks = length_min:length_max, limits = c(length_min, length_max)) +
     guides(
       color = guide_legend(override.aes = list(linewidth = 1.2, size = 4)),
       fill  = "none"
@@ -432,11 +503,21 @@ plot_length_group <- function(length_dist_df, control_groups, treated_group) {
 #' Generate all group comparison plots
 #'
 #' @param data Data list from load_data()
-generate_all_plots <- function(data) {
+#' @param output_dir Output directory for TSVs and plots
+#' @param formats Character vector of output formats (`png`, `pdf`)
+#' @param length_min Minimum piRNA length (nt)
+#' @param length_max Maximum piRNA length (nt)
+generate_all_plots <- function(
+    data,
+    output_dir,
+    formats = c("png", "pdf"),
+    length_min = 24L,
+    length_max = 35L
+) {
   # Process data
-  sample_rpm <- compute_sample_rpm(data)
+  sample_rpm <- compute_sample_rpm(data, length_min = length_min, length_max = length_max)
   length_dist_df <- process_length_dist(sample_rpm)
-  export_length_rpm(sample_rpm, length_dist_df, OUTPUT_DIR)
+  export_length_rpm(sample_rpm, length_dist_df, output_dir)
 
   available_groups <- unique(length_dist_df$group_name)
 
@@ -466,63 +547,90 @@ generate_all_plots <- function(data) {
     ))
 
     for (control_group in control_groups) {
-      print_significance_per_length(data, control_group, treated_group)
+      print_significance_per_length(
+        data,
+        control_group,
+        treated_group,
+        length_min = length_min,
+        length_max = length_max
+      )
     }
 
     # Create plot using all replicates in each group
-    p <- plot_length_group(length_dist_df, control_groups, treated_group)
+    p <- plot_length_group(
+      length_dist_df,
+      control_groups,
+      treated_group,
+      length_min = length_min,
+      length_max = length_max
+    )
     treated_slug <- make_group_slug(treated_group)
     control_slug <- make_group_slug(control_groups)
 
-    # Save as PNG (300ppi)
-    png_file <- file.path(
-      OUTPUT_DIR,
-      sprintf(
-        "pirna_length_distribution_%s_vs_%s.png",
-        treated_slug,
-        control_slug
+    if ("png" %in% formats) {
+      # Save as PNG (300ppi)
+      png_file <- file.path(
+        output_dir,
+        sprintf(
+          "pirna_length_distribution_%s_vs_%s.png",
+          treated_slug,
+          control_slug
+        )
       )
-    )
-    ggsave(
-      filename = png_file,
-      plot = p,
-      width = 8,
-      height = 5,
-      units = "in",
-      dpi = 300
-    )
-    message(sprintf("  Saved PNG: %s", png_file))
+      ggsave(
+        filename = png_file,
+        plot = p,
+        width = 8,
+        height = 5,
+        units = "in",
+        dpi = 300
+      )
+      message(sprintf("  Saved PNG: %s", png_file))
+    }
 
-    # Save as PDF (vector format)
-    pdf_file <- file.path(
-      OUTPUT_DIR,
-      sprintf(
-        "pirna_length_distribution_%s_vs_%s.pdf",
-        treated_slug,
-        control_slug
+    if ("pdf" %in% formats) {
+      # Save as PDF (vector format)
+      pdf_file <- file.path(
+        output_dir,
+        sprintf(
+          "pirna_length_distribution_%s_vs_%s.pdf",
+          treated_slug,
+          control_slug
+        )
       )
-    )
-    ggsave(
-      filename = pdf_file,
-      plot = p,
-      width = 8,
-      height = 5,
-      units = "in",
-      device = pdf
-    )
-    message(sprintf("  Saved PDF: %s", pdf_file))
+      ggsave(
+        filename = pdf_file,
+        plot = p,
+        width = 8,
+        height = 5,
+        units = "in",
+        device = pdf
+      )
+      message(sprintf("  Saved PDF: %s", pdf_file))
+    }
   }
 
-  message("All plots saved to ", OUTPUT_DIR)
+  message("All plots saved to ", output_dir)
 }
 
 # Main execution
 main <- function() {
+  args <- parse_cli_args()
+  if (!dir.exists(args$output_dir)) {
+    dir.create(args$output_dir, recursive = TRUE)
+  }
+
   message("Loading data...")
-  data <- load_data()
+  data <- load_data(args$length_dist, args$filter_summary, args$sample_map)
 
   message("Processing length distribution...")
-  generate_all_plots(data)
+  generate_all_plots(
+    data,
+    output_dir = args$output_dir,
+    formats = args$formats,
+    length_min = args$length_min,
+    length_max = args$length_max
+  )
 
   message("Done!")
 }

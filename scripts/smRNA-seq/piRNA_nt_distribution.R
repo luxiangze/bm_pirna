@@ -7,30 +7,77 @@
 #' @date 2025-01-23
 
 # Load required packages
-library(here)
+library(optparse)
 library(tidyverse)
 library(ggplot2)
 library(scales)
 library(patchwork)
 
-# Define file paths
-DATA_DIR <- here()
-PIRNA_STATS_DIR <- file.path(DATA_DIR, "data/processed/sugp1_smRNA-seq_20260822/transposon_dedrived_pirna_stats")
-SAMPLE_MAP_FILE <- file.path(DATA_DIR, "data/external/sample_map.csv")
-OUTPUT_DIR <- file.path(DATA_DIR, "data/processed/sugp1_smRNA-seq_20260822/plots")
+DEFAULT_FIRST_NT_REL <- "data/processed/sugp1_smRNA-seq_20260822/transposon_dedrived_pirna_stats/first_nt_distribution.tsv"
+DEFAULT_TENTH_NT_REL <- "data/processed/sugp1_smRNA-seq_20260822/transposon_dedrived_pirna_stats/tenth_nt_distribution.tsv"
+DEFAULT_SAMPLE_MAP_REL <- "data/external/sample_map.csv"
+DEFAULT_OUTPUT_DIR_REL <- "data/processed/sugp1_smRNA-seq_20260822/plots"
 
-# Create output directory if not exists
-if (!dir.exists(OUTPUT_DIR)) {
-  dir.create(OUTPUT_DIR, recursive = TRUE)
+#' Parse comma-separated output formats
+#'
+#' @param format_str Comma-separated format string (e.g. "png,pdf")
+#' @return Character vector of unique lowercase formats
+parse_formats <- function(format_str) {
+  formats <- str_split(format_str, fixed(","))[[1]] %>%
+    str_trim() %>%
+    str_to_lower()
+  formats <- formats[formats != ""]
+  allowed <- c("png", "pdf")
+  if (length(formats) == 0L || any(!(formats %in% allowed))) {
+    stop("Invalid --format '", format_str, "'. Expected comma-separated values from: png, pdf.")
+  }
+  unique(formats)
+}
+
+#' Parse CLI options with backward-compatible repo defaults
+#'
+#' @return Named list of resolved paths and plotting options
+parse_cli_args <- function() {
+  option_list <- list(
+    make_option("--first-nt", type = "character", default = NULL, dest = "first_nt",
+                help = "Path to first_nt_distribution.tsv"),
+    make_option("--tenth-nt", type = "character", default = NULL, dest = "tenth_nt",
+                help = "Path to tenth_nt_distribution.tsv"),
+    make_option("--filter-summary", type = "character", default = NULL, dest = "filter_summary",
+                help = "Optional filter summary path (accepted for CLI parity)"),
+    make_option("--sample-map", type = "character", default = NULL, dest = "sample_map",
+                help = "Path to sample_map.csv"),
+    make_option("--output-dir", type = "character", default = NULL, dest = "output_dir",
+                help = "Output directory for plots"),
+    make_option("--format", type = "character", default = "png,pdf", dest = "format",
+                help = "Comma-separated output formats: png, pdf [default: %default]")
+  )
+
+  opts <- parse_args(OptionParser(option_list = option_list))
+  # Resolve here::here() lazily only when any default path is needed.
+  need_repo_root <- is.null(opts$first_nt) || is.null(opts$tenth_nt) ||
+    is.null(opts$sample_map) || is.null(opts$output_dir)
+  repo_root <- if (need_repo_root) here::here() else NULL
+
+  list(
+    first_nt = opts$first_nt %||% file.path(repo_root, DEFAULT_FIRST_NT_REL),
+    tenth_nt = opts$tenth_nt %||% file.path(repo_root, DEFAULT_TENTH_NT_REL),
+    sample_map = opts$sample_map %||% file.path(repo_root, DEFAULT_SAMPLE_MAP_REL),
+    output_dir = opts$output_dir %||% file.path(repo_root, DEFAULT_OUTPUT_DIR_REL),
+    formats = parse_formats(opts$format)
+  )
 }
 
 #' Load data files
 #'
+#' @param first_nt_file Path to first_nt_distribution.tsv
+#' @param tenth_nt_file Path to tenth_nt_distribution.tsv
+#' @param sample_map_file Path to sample_map.csv
 #' @return List containing loaded data frames
-load_data <- function() {
+load_data <- function(first_nt_file, tenth_nt_file, sample_map_file) {
   # Load first nucleotide distribution
   first_nt <- read_tsv(
-    file.path(PIRNA_STATS_DIR, "first_nt_distribution.tsv"),
+    first_nt_file,
     col_types = cols(
       sample = col_character(),
       nucleotide = col_character(),
@@ -41,7 +88,7 @@ load_data <- function() {
 
   # Load tenth nucleotide distribution
   tenth_nt <- read_tsv(
-    file.path(PIRNA_STATS_DIR, "tenth_nt_distribution.tsv"),
+    tenth_nt_file,
     col_types = cols(
       sample = col_character(),
       nucleotide = col_character(),
@@ -51,7 +98,7 @@ load_data <- function() {
   )
 
   # Load sample map
-  sample_map <- read_csv(SAMPLE_MAP_FILE, col_types = cols())
+  sample_map <- read_csv(sample_map_file, col_types = cols())
   required_map_columns <- c("Control_sample", "Treated_sample")
   missing_map_columns <- setdiff(required_map_columns, names(sample_map))
   if (length(missing_map_columns) > 0) {
@@ -239,7 +286,7 @@ create_modern_plot <- function(first_data, tenth_data, treatment_name) {
 #' Generate all group comparison plots for nucleotide distribution
 #'
 #' @param data Data list from load_data()
-generate_all_plots <- function(data) {
+generate_all_plots <- function(data, output_dir, formats = c("png", "pdf")) {
   # Groups present in the nucleotide distribution data (replicate suffix stripped)
   available_groups <- unique(str_replace(
     c(data$first_nt$sample, data$tenth_nt$sample),
@@ -280,41 +327,50 @@ generate_all_plots <- function(data) {
     # Create combined modern plot using patchwork
     p_combined <- create_modern_plot(first_nt_group, tenth_nt_group, treatment_name)
 
-    # Save as PNG (300ppi)
-    png_file <- file.path(OUTPUT_DIR, sprintf("pirna_nt_distribution_%s_vs_%s_combined.png", treated_slug, control_slug))
-    ggsave(
-      filename = png_file,
-      plot = p_combined,
-      width = 10,
-      height = 10,
-      units = "in",
-      dpi = 300
-    )
-    message(sprintf("  Saved PNG: %s", png_file))
+    if ("png" %in% formats) {
+      # Save as PNG (300ppi)
+      png_file <- file.path(output_dir, sprintf("pirna_nt_distribution_%s_vs_%s_combined.png", treated_slug, control_slug))
+      ggsave(
+        filename = png_file,
+        plot = p_combined,
+        width = 10,
+        height = 10,
+        units = "in",
+        dpi = 300
+      )
+      message(sprintf("  Saved PNG: %s", png_file))
+    }
 
-    # Save as PDF (vector format)
-    pdf_file <- file.path(OUTPUT_DIR, sprintf("pirna_nt_distribution_%s_vs_%s_combined.pdf", treated_slug, control_slug))
-    ggsave(
-      filename = pdf_file,
-      plot = p_combined,
-      width = 10,
-      height = 10,
-      units = "in",
-      device = pdf
-    )
-    message(sprintf("  Saved PDF: %s", pdf_file))
+    if ("pdf" %in% formats) {
+      # Save as PDF (vector format)
+      pdf_file <- file.path(output_dir, sprintf("pirna_nt_distribution_%s_vs_%s_combined.pdf", treated_slug, control_slug))
+      ggsave(
+        filename = pdf_file,
+        plot = p_combined,
+        width = 10,
+        height = 10,
+        units = "in",
+        device = pdf
+      )
+      message(sprintf("  Saved PDF: %s", pdf_file))
+    }
   }
 
-  message("All plots saved to ", OUTPUT_DIR)
+  message("All plots saved to ", output_dir)
 }
 
 # Main execution
 main <- function() {
+  args <- parse_cli_args()
+  if (!dir.exists(args$output_dir)) {
+    dir.create(args$output_dir, recursive = TRUE)
+  }
+
   message("Loading data...")
-  data <- load_data()
+  data <- load_data(args$first_nt, args$tenth_nt, args$sample_map)
 
   message("Generating nucleotide distribution paired comparison plots (mean of replicates)...")
-  generate_all_plots(data)
+  generate_all_plots(data, args$output_dir, args$formats)
 
   message("Done!")
 }

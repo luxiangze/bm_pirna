@@ -1,0 +1,5 @@
+sample,fastq,adapter,rm_adapter
+control_rep1,../../data/raw/sugp1-2/smRNA-seq/control_rep1.fq.gz,,
+control_rep2,s3://pirna-rawdata/sugp1-2/smRNA-seq/control_rep2.fq.gz,TGGAATTCTCGGGTGCCAAGG,true
+p200_rep1,rustfs/pirna-rawdata/sugp1-2/smRNA-seq/p200_rep1.fq.gz,,
+sugp1_rep1,../../data/raw/sugp1-2/smRNA-seq/sugp1_rep1.fq.gz,,

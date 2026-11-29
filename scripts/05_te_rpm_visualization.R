@@ -8,19 +8,73 @@
 #' @date 2026-08-23
 
 # Load required packages
-library(here)
+library(optparse)
 library(tidyverse)
 library(ggplot2)
 library(scales)
 
-# Define file paths
-DATA_DIR <- here()
-TE_RPM_DIR <- file.path(DATA_DIR, "data/processed/sugp1_smRNA-seq_20260822/transposon_rpm")
-SAMPLE_MAP_FILE <- file.path(DATA_DIR, "data/external/sample_map.csv")
-OUTPUT_DIR <- file.path(DATA_DIR, "data/processed/sugp1_smRNA-seq_20260822/plots")
+DEFAULT_TOP_CLASS_REL <- "data/processed/sugp1_smRNA-seq_20260822/transposon_rpm/te_top_class_rpm_matrix.tsv"
+DEFAULT_SUB_CLASS_REL <- "data/processed/sugp1_smRNA-seq_20260822/transposon_rpm/te_sub_class_rpm_matrix.tsv"
+DEFAULT_SAMPLE_MAP_REL <- "data/external/sample_map.csv"
+DEFAULT_OUTPUT_DIR_REL <- "data/processed/sugp1_smRNA-seq_20260822/plots"
 
 # Keep rows where max RPM across compared samples is at least this value
 RPM_THRESHOLD <- 1000
+
+#' Parse comma-separated output formats
+#'
+#' @param format_str Comma-separated format string (e.g. "png,pdf")
+#' @return Character vector of unique lowercase formats
+parse_formats <- function(format_str) {
+  formats <- str_split(format_str, fixed(","))[[1]] %>%
+    str_trim() %>%
+    str_to_lower()
+  formats <- formats[formats != ""]
+  allowed <- c("png", "pdf")
+  if (length(formats) == 0L || any(!(formats %in% allowed))) {
+    stop("Invalid --format '", format_str, "'. Expected comma-separated values from: png, pdf.")
+  }
+  unique(formats)
+}
+
+#' Parse CLI options with backward-compatible repo defaults
+#'
+#' @return Named list of resolved paths and plotting options
+parse_cli_args <- function() {
+  option_list <- list(
+    make_option("--top-class", type = "character", default = NULL, dest = "top_class",
+                help = "Path to te_top_class_rpm_matrix.tsv"),
+    make_option("--sub-class", type = "character", default = NULL, dest = "sub_class",
+                help = "Path to te_sub_class_rpm_matrix.tsv"),
+    make_option("--sample-map", type = "character", default = NULL, dest = "sample_map",
+                help = "Path to sample_map.csv"),
+    make_option("--output-dir", type = "character", default = NULL, dest = "output_dir",
+                help = "Output directory for plots"),
+    make_option("--format", type = "character", default = "png,pdf", dest = "format",
+                help = "Comma-separated output formats: png, pdf [default: %default]"),
+    make_option("--rpm-threshold", type = "double", default = RPM_THRESHOLD, dest = "rpm_threshold",
+                help = "Minimum max RPM across compared samples [default: %default]")
+  )
+
+  opts <- parse_args(OptionParser(option_list = option_list))
+  # Resolve here::here() lazily only when any default path is needed.
+  need_repo_root <- is.null(opts$top_class) || is.null(opts$sub_class) ||
+    is.null(opts$sample_map) || is.null(opts$output_dir)
+  repo_root <- if (need_repo_root) here::here() else NULL
+
+  if (is.na(opts$rpm_threshold) || opts$rpm_threshold < 0) {
+    stop("Invalid --rpm-threshold: must be >= 0.")
+  }
+
+  list(
+    top_class = opts$top_class %||% file.path(repo_root, DEFAULT_TOP_CLASS_REL),
+    sub_class = opts$sub_class %||% file.path(repo_root, DEFAULT_SUB_CLASS_REL),
+    sample_map = opts$sample_map %||% file.path(repo_root, DEFAULT_SAMPLE_MAP_REL),
+    output_dir = opts$output_dir %||% file.path(repo_root, DEFAULT_OUTPUT_DIR_REL),
+    formats = parse_formats(opts$format),
+    rpm_threshold = opts$rpm_threshold
+  )
+}
 
 #' Build the condition color palette for one comparison
 #'
@@ -132,26 +186,24 @@ make_group_slug <- function(groups) {
   paste(slug_parts, collapse = "_and_")
 }
 
-# Create output directory if not exists
-if (!dir.exists(OUTPUT_DIR)) {
-  dir.create(OUTPUT_DIR, recursive = TRUE)
-}
-
 #' Load data files
 #'
+#' @param top_class_file Path to te_top_class_rpm_matrix.tsv
+#' @param sub_class_file Path to te_sub_class_rpm_matrix.tsv
+#' @param sample_map_file Path to sample_map.csv
 #' @return List containing loaded data frames
-load_data <- function() {
+load_data <- function(top_class_file, sub_class_file, sample_map_file) {
   top_class <- read_tsv(
-    file.path(TE_RPM_DIR, "te_top_class_rpm_matrix.tsv"),
+    top_class_file,
     col_types = cols(te_class = col_character(), .default = col_double())
   )
 
   sub_class <- read_tsv(
-    file.path(TE_RPM_DIR, "te_sub_class_rpm_matrix.tsv"),
+    sub_class_file,
     col_types = cols(te_class = col_character(), .default = col_double())
   )
 
-  sample_map <- read_csv(SAMPLE_MAP_FILE, col_types = cols())
+  sample_map <- read_csv(sample_map_file, col_types = cols())
   required_map_columns <- c("Control_sample", "Treated_sample")
   missing_map_columns <- setdiff(required_map_columns, names(sample_map))
   if (length(missing_map_columns) > 0) {
@@ -170,15 +222,18 @@ load_data <- function() {
 
 #' Sample columns matching one or more group names
 #'
+#' Matches both replicated columns (e.g. `control_rep1`) and single-replicate
+#' columns without `_repN` suffix (e.g. `CRM1`).
+#'
 #' @param df RPM matrix with te_class plus sample columns
 #' @param groups Character vector of group names (e.g. "control", "sugp1")
 #' @return Character vector of matching sample column names
 get_sample_cols <- function(df, groups) {
-  pattern <- paste0("^(", paste(str_escape(groups), collapse = "|"), ")_rep\\d+$")
+  pattern <- paste0("^(", paste(str_escape(groups), collapse = "|"), ")(_rep\\d+)?$")
   names(df)[str_detect(names(df), pattern)]
 }
 
-#' Discard rows where all compared samples fall below RPM_THRESHOLD
+#' Discard rows where all compared samples fall below rpm_threshold
 #'
 #' @param df RPM matrix
 #' @param sample_cols Sample columns to consider
@@ -208,14 +263,24 @@ to_long <- function(df, sample_cols, control_groups, treated_group) {
     group_names
   }
 
+  rep_levels <- unique(if_else(
+    str_detect(sample_cols, "_rep\\d+$"),
+    str_extract(sample_cols, "rep\\d+$"),
+    sample_cols
+  ))
+
   df %>%
     pivot_longer(all_of(sample_cols), names_to = "sample", values_to = "rpm") %>%
     mutate(
       group_name = str_replace(sample, "_rep\\d+$", ""),
       group = factor(group_name, levels = group_names, labels = group_labels),
       rep_label = factor(
-        str_extract(sample, "rep\\d+$"),
-        levels = unique(str_extract(sample_cols, "rep\\d+$"))
+        if_else(
+          str_detect(sample, "_rep\\d+$"),
+          str_extract(sample, "rep\\d+$"),
+          sample
+        ),
+        levels = rep_levels
       )
     )
 }
@@ -494,23 +559,28 @@ plot_heatmap <- function(long_df, cond_colors) {
     )
 }
 
-#' Save a plot as PNG (300 dpi) and PDF
+#' Save a plot as PNG (300 dpi) and/or PDF
 #'
 #' @param plot ggplot object
+#' @param output_dir Directory to write plot files into
 #' @param filename File stem without extension
 #' @param width Width in inches
 #' @param height Height in inches
-save_plot <- function(plot, filename, width, height) {
-  png_file <- file.path(OUTPUT_DIR, paste0(filename, ".png"))
-  pdf_file <- file.path(OUTPUT_DIR, paste0(filename, ".pdf"))
+#' @param formats Character vector of output formats (`png`, `pdf`)
+save_plot <- function(plot, output_dir, filename, width, height, formats = c("png", "pdf")) {
+  if ("png" %in% formats) {
+    png_file <- file.path(output_dir, paste0(filename, ".png"))
+    ggsave(png_file, plot = plot, width = width, height = height, units = "in", dpi = 300)
+    message(sprintf("  Saved PNG: %s", png_file))
+  }
 
-  ggsave(png_file, plot = plot, width = width, height = height, units = "in", dpi = 300)
-  message(sprintf("  Saved PNG: %s", png_file))
-
-  ggsave(
-    pdf_file, plot = plot, width = width, height = height, units = "in", device = pdf
-  )
-  message(sprintf("  Saved PDF: %s", pdf_file))
+  if ("pdf" %in% formats) {
+    pdf_file <- file.path(output_dir, paste0(filename, ".pdf"))
+    ggsave(
+      pdf_file, plot = plot, width = width, height = height, units = "in", device = pdf
+    )
+    message(sprintf("  Saved PDF: %s", pdf_file))
+  }
 }
 
 #' Prepare long-format data for one matrix and one group pair
@@ -519,8 +589,15 @@ save_plot <- function(plot, filename, width, height) {
 #' @param control_groups Control group name(s); may be a vector
 #' @param treated_group Treated group name
 #' @param label Label used in log messages
+#' @param rpm_threshold Minimum max RPM across compared samples
 #' @return Long data frame, or NULL if no rows / samples remain
-prepare_pair_data <- function(matrix_df, control_groups, treated_group, label) {
+prepare_pair_data <- function(
+    matrix_df,
+    control_groups,
+    treated_group,
+    label,
+    rpm_threshold = RPM_THRESHOLD
+) {
   sample_cols <- get_sample_cols(matrix_df, c(control_groups, treated_group))
   if (length(sample_cols) == 0) {
     message(sprintf("  No sample columns for %s vs %s in %s, skip",
@@ -530,11 +607,11 @@ prepare_pair_data <- function(matrix_df, control_groups, treated_group, label) {
 
   filtered <- matrix_df %>%
     filter(te_class != "Unknown") %>%
-    filter_by_max_rpm(sample_cols)
+    filter_by_max_rpm(sample_cols, threshold = rpm_threshold)
 
   message(sprintf(
     "  %s: retained %d / %d rows (max RPM >= %s)",
-    label, nrow(filtered), nrow(matrix_df), RPM_THRESHOLD
+    label, nrow(filtered), nrow(matrix_df), rpm_threshold
   ))
 
   if (nrow(filtered) == 0) {
@@ -550,7 +627,17 @@ prepare_pair_data <- function(matrix_df, control_groups, treated_group, label) {
 #' @param data Data list from load_data()
 #' @param control_groups Control group name(s); may be a vector
 #' @param treated_group Treated group name
-generate_pair_plots <- function(data, control_groups, treated_group) {
+#' @param output_dir Output directory for plot files
+#' @param formats Character vector of output formats (`png`, `pdf`)
+#' @param rpm_threshold Minimum max RPM across compared samples
+generate_pair_plots <- function(
+    data,
+    control_groups,
+    treated_group,
+    output_dir,
+    formats = c("png", "pdf"),
+    rpm_threshold = RPM_THRESHOLD
+) {
   cond_colors <- create_cond_colors(control_groups, treated_group)
   treated_slug <- make_group_slug(treated_group)
   control_slug <- make_group_slug(control_groups)
@@ -560,36 +647,46 @@ generate_pair_plots <- function(data, control_groups, treated_group) {
   message(sprintf("Generating plots for group: %s vs %s", control_label, treated_group))
 
   top_long <- prepare_pair_data(
-    data$top_class, control_groups, treated_group, "te_top_class"
+    data$top_class, control_groups, treated_group, "te_top_class",
+    rpm_threshold = rpm_threshold
   )
   if (!is.null(top_long)) {
     print_significance_per_class(top_long, cond_colors)
     save_plot(
       plot_grouped_bar(top_long, cond_colors),
+      output_dir,
       sprintf("te_top_class_grouped_bar_%s", base_name),
-      width = 8, height = 6
+      width = 8, height = 6,
+      formats = formats
     )
     save_plot(
       plot_normalized_bar(top_long, cond_colors),
+      output_dir,
       sprintf("te_top_class_normalized_bar_%s", base_name),
-      width = 8, height = 6
+      width = 8, height = 6,
+      formats = formats
     )
   }
 
   sub_long <- prepare_pair_data(
-    data$sub_class, control_groups, treated_group, "te_sub_class"
+    data$sub_class, control_groups, treated_group, "te_sub_class",
+    rpm_threshold = rpm_threshold
   )
   if (!is.null(sub_long)) {
     print_significance_per_class(sub_long, cond_colors)
     save_plot(
       plot_normalized_bar(sub_long, cond_colors, x_angle = 45, point_size = 2.5, base_size = 16),
+      output_dir,
       sprintf("te_sub_class_normalized_bar_%s", base_name),
-      width = 12, height = 6
+      width = 12, height = 6,
+      formats = formats
     )
     save_plot(
       plot_heatmap(sub_long, cond_colors),
+      output_dir,
       sprintf("te_sub_class_heatmap_%s", base_name),
-      width = 8, height = 5
+      width = 8, height = 5,
+      formats = formats
     )
   }
 }
@@ -597,7 +694,15 @@ generate_pair_plots <- function(data, control_groups, treated_group) {
 #' Generate all group comparison plots
 #'
 #' @param data Data list from load_data()
-generate_all_plots <- function(data) {
+#' @param output_dir Output directory for plot files
+#' @param formats Character vector of output formats (`png`, `pdf`)
+#' @param rpm_threshold Minimum max RPM across compared samples
+generate_all_plots <- function(
+    data,
+    output_dir,
+    formats = c("png", "pdf"),
+    rpm_threshold = RPM_THRESHOLD
+) {
   # Groups available across both RPM matrices (replicate suffix stripped)
   available_groups <- unique(str_replace(
     names(data$top_class)[-1], "_rep\\d+$", ""
@@ -616,19 +721,36 @@ generate_all_plots <- function(data) {
 
     validate_comparison_groups(control_groups, treated_group, available_groups)
 
-    generate_pair_plots(data, control_groups, treated_group)
+    generate_pair_plots(
+      data,
+      control_groups,
+      treated_group,
+      output_dir = output_dir,
+      formats = formats,
+      rpm_threshold = rpm_threshold
+    )
   }
 
-  message("All plots saved to ", OUTPUT_DIR)
+  message("All plots saved to ", output_dir)
 }
 
 # Main execution
 main <- function() {
+  args <- parse_cli_args()
+  if (!dir.exists(args$output_dir)) {
+    dir.create(args$output_dir, recursive = TRUE)
+  }
+
   message("Loading data...")
-  data <- load_data()
+  data <- load_data(args$top_class, args$sub_class, args$sample_map)
 
   message("Processing TE RPM visualization...")
-  generate_all_plots(data)
+  generate_all_plots(
+    data,
+    output_dir = args$output_dir,
+    formats = args$formats,
+    rpm_threshold = args$rpm_threshold
+  )
 
   message("Done!")
 }
