@@ -21,6 +21,27 @@ process BOWTIE_BUILD_STRUCTURAL_RNA {
     """
 }
 
+process BOWTIE2_BUILD_STRUCTURAL_RNA {
+    tag "${prefix}"
+    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/bowtie2_index" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
+
+    input:
+    path fasta
+    val prefix
+    val pixi_bin
+
+    output:
+    tuple val(prefix), path("${prefix}.*.bt2*"), emit: index
+
+    script:
+    """
+    if [[ -n '${pixi_bin}' ]]; then
+        export PATH="${pixi_bin}:\${PATH}"
+    fi
+    bowtie2-build --threads '${task.cpus}' --quiet '${fasta}' '${prefix}'
+    """
+}
+
 process BOWTIE_BUILD_TRANSPOSON {
     tag "${prefix}"
     publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/bowtie_index" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
@@ -39,6 +60,27 @@ process BOWTIE_BUILD_TRANSPOSON {
         export PATH="${pixi_bin}:\${PATH}"
     fi
     bowtie-build -f --quiet '${fasta}' '${prefix}'
+    """
+}
+
+process BOWTIE_BUILD_GENOME {
+    tag "${prefix}"
+    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/bowtie_index" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
+
+    input:
+    path fasta
+    val prefix
+    val pixi_bin
+
+    output:
+    tuple val(prefix), path("${prefix}.*.ebwt*"), emit: index
+
+    script:
+    """
+    if [[ -n '${pixi_bin}' ]]; then
+        export PATH="${pixi_bin}:\${PATH}"
+    fi
+    bowtie-build --threads '${task.cpus}' -f --quiet '${fasta}' '${prefix}'
     """
 }
 
@@ -194,6 +236,8 @@ process FILTER_STRUCTURAL_RNA {
     tuple val(sample), path(reads, stageAs: 'input_reads/*')
     tuple val(index_prefix), path(index_files)
     path 'bowtie_filter_sample.py'
+    val aligner
+    val bowtie2_args
     val pixi_bin
     val repo_root
 
@@ -211,20 +255,92 @@ process FILTER_STRUCTURAL_RNA {
     fi
     PYTHON_BIN="\$(command -v python3 || command -v python)"
 
+    EXTRA_ARGS=()
+    if [[ '${aligner}' == 'bowtie2' && -n '${bowtie2_args}' ]]; then
+        EXTRA_ARGS+=(--bowtie2-args '${bowtie2_args}')
+    fi
+
     "\$PYTHON_BIN" bowtie_filter_sample.py \\
         --sample '${sample}' \\
         --input '${reads}' \\
         --index '${index_prefix}' \\
+        --aligner '${aligner}' \\
         --mode exclude \\
         --mismatches '${params.structure_rna_mismatches}' \\
         --threads '${task.cpus}' \\
         --output '${sample}.fq.gz' \\
-        --count-output '${sample}.struct.filter_count.tsv'
+        --count-output '${sample}.struct.filter_count.tsv' \\
+        "\${EXTRA_ARGS[@]}"
     """
 }
 
 process MERGE_STRUCTURAL_RNA_COUNTS {
     publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/structure_rna_filtered" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
+
+    input:
+    path 'counts/*'
+    path 'merge_tsv.py'
+    val pixi_bin
+    val repo_root
+
+    output:
+    path 'filtered_read_counts.tsv', emit: tsv
+
+    script:
+    """
+    if [[ -n '${pixi_bin}' ]]; then
+        export PATH="${pixi_bin}:\${PATH}"
+    fi
+    if [[ -n '${repo_root}' ]]; then
+        export PYTHONPATH="${repo_root}\${PYTHONPATH:+:\${PYTHONPATH}}"
+    fi
+    PYTHON_BIN="\$(command -v python3 || command -v python)"
+
+    "\$PYTHON_BIN" merge_tsv.py \\
+        --inputs counts/*.tsv \\
+        --output filtered_read_counts.tsv \\
+        --sort-cols 0
+    """
+}
+
+process COUNT_GENOME_MAPPED {
+    tag "${sample}"
+    cpus params.genome_cpus
+    maxForks params.genome_max_forks
+
+    input:
+    tuple val(sample), path(reads, stageAs: 'input_reads/*')
+    tuple val(index_prefix), path(index_files)
+    path 'count_genome_mapped.py'
+    path 'bowtie_filter_sample.py'
+    val pixi_bin
+    val repo_root
+
+    output:
+    tuple val(sample), path("${sample}.genome.filter_count.tsv"), emit: count
+
+    script:
+    """
+    if [[ -n '${pixi_bin}' ]]; then
+        export PATH="${pixi_bin}:\${PATH}"
+    fi
+    if [[ -n '${repo_root}' ]]; then
+        export PYTHONPATH="${repo_root}\${PYTHONPATH:+:\${PYTHONPATH}}"
+    fi
+    PYTHON_BIN="\$(command -v python3 || command -v python)"
+
+    "\$PYTHON_BIN" count_genome_mapped.py \\
+        --sample '${sample}' \\
+        --input '${reads}' \\
+        --index '${index_prefix}' \\
+        --mismatches '${params.genome_mismatches}' \\
+        --threads '${task.cpus}' \\
+        --output '${sample}.genome.filter_count.tsv'
+    """
+}
+
+process MERGE_GENOME_MAPPED_COUNTS {
+    publishDir { "${params.outdir.toString().replaceAll('/+$', '') ?: '/'}/genome_mapped" }, mode: params.publish_dir_mode, overwrite: true, failOnError: true
 
     input:
     path 'counts/*'
@@ -283,6 +399,7 @@ process FILTER_TRANSPOSON {
         --sample '${sample}' \\
         --input '${reads}' \\
         --index '${index_prefix}' \\
+        --aligner bowtie1 \\
         --mode include \\
         --mismatches '${params.transposon_filter_mismatches}' \\
         --threads '${task.cpus}' \\
@@ -653,10 +770,12 @@ workflow {
     if (!(publishMode in allowedPublishModes)) {
         error "Invalid --publish_dir_mode '${params.publish_dir_mode}'. Allowed values: ${allowedPublishModes.sort().join(', ')}."
     }
-    if ((params.qc_max_forks as int) < 1 || (params.bowtie_max_forks as int) < 1 || (params.rpm_max_forks as int) < 1) {
+    if ((params.qc_max_forks as int) < 1 || (params.bowtie_max_forks as int) < 1 ||
+            (params.genome_max_forks as int) < 1 || (params.rpm_max_forks as int) < 1) {
         error 'All *_max_forks parameters must be >= 1.'
     }
-    if ((params.qc_cpus as int) < 1 || (params.bowtie_cpus as int) < 1 || (params.rpm_cpus as int) < 1) {
+    if ((params.qc_cpus as int) < 1 || (params.bowtie_cpus as int) < 1 ||
+            (params.genome_cpus as int) < 1 || (params.rpm_cpus as int) < 1) {
         error 'All *_cpus parameters must be >= 1.'
     }
     if ((params.download_retries as int) < 1) {
@@ -668,8 +787,26 @@ workflow {
     if ((params.min_length as int) < 1 || (params.max_length as int) < (params.min_length as int)) {
         error "Invalid cutadapt length bounds: min_length (${params.min_length}) must be >= 1 and <= max_length (${params.max_length})."
     }
-    if ((params.structure_rna_mismatches as int) < 0 || (params.transposon_filter_mismatches as int) < 0 || (params.rpm_mismatches as int) < 0) {
+    if ((params.structure_rna_mismatches as int) < 0 || (params.transposon_filter_mismatches as int) < 0 ||
+            (params.genome_mismatches as int) < 0 || (params.rpm_mismatches as int) < 0) {
         error 'Mismatch counts (*_mismatches) must be >= 0.'
+    }
+    def structureAligner = params.structure_rna_aligner
+        ? params.structure_rna_aligner.toString().trim().toLowerCase()
+        : ''
+    if (!(structureAligner in ['bowtie1', 'bowtie2'])) {
+        error "Invalid --structure_rna_aligner '${params.structure_rna_aligner}': expected 'bowtie1' or 'bowtie2'."
+    }
+    def structureBowtie2Args = normalizeOptionalText.call(params.structure_rna_bowtie2_args)
+    if (structureBowtie2Args.contains("'") || structureBowtie2Args.contains('"') ||
+            structureBowtie2Args.contains('\n') || structureBowtie2Args.contains('\r')) {
+        error "Invalid --structure_rna_bowtie2_args: contains unsupported quotes or newlines."
+    }
+    def rpmNormMode = params.rpm_norm_mode
+        ? params.rpm_norm_mode.toString().trim().toLowerCase()
+        : ''
+    if (!(rpmNormMode in ['genome_mapped', 'structure_filtered'])) {
+        error "Invalid --rpm_norm_mode '${params.rpm_norm_mode}': expected 'genome_mapped' or 'structure_filtered'."
     }
     if ((params.plot_length_min as int) < 1 || (params.plot_length_max as int) < (params.plot_length_min as int)) {
         error "Invalid plot length bounds: plot_length_min (${params.plot_length_min}) must be >= 1 and <= plot_length_max (${params.plot_length_max})."
@@ -925,8 +1062,14 @@ workflow {
         tuple(sample, fqSpec.spec, fqSpec.isRemote, finalRm ? finalAdp : '', finalRm)
     }
 
-    // Resolve prebuilt Bowtie1 index or build from FASTA
-    def resolveBowtieIndex = { indexParam, fastaParam, label ->
+    // Resolve prebuilt Bowtie1/Bowtie2 index or build from FASTA
+    def resolveBowtieIndex = { indexParam, fastaParam, label, aligner = 'bowtie1' ->
+        def isBt2 = aligner == 'bowtie2'
+        def extSmall = isBt2 ? '.1.bt2' : '.1.ebwt'
+        def extLarge = isBt2 ? '.1.bt2l' : '.1.ebwtl'
+        def globExt = isBt2 ? '*.bt2*' : '*.ebwt*'
+        def engineLabel = isBt2 ? 'Bowtie2' : 'Bowtie1'
+
         def cleanIndex = normalizeOptionalText.call(indexParam)
         if (cleanIndex) {
             def prefixPath = resolvePath.call(launchDir, cleanIndex).toAbsolutePath().normalize()
@@ -938,14 +1081,14 @@ workflow {
             if (!parentDir || !parentDir.isDirectory()) {
                 error "${label} index directory not found: ${prefixPath}"
             }
-            def hasSmall = java.nio.file.Files.isReadable(parentDir.resolve("${prefixName}.1.ebwt"))
-            def hasLarge = java.nio.file.Files.isReadable(parentDir.resolve("${prefixName}.1.ebwtl"))
+            def hasSmall = java.nio.file.Files.isReadable(parentDir.resolve("${prefixName}${extSmall}"))
+            def hasLarge = java.nio.file.Files.isReadable(parentDir.resolve("${prefixName}${extLarge}"))
             if (!hasSmall && !hasLarge) {
-                error "${label} Bowtie1 index not found at prefix: ${prefixPath}"
+                error "${label} ${engineLabel} index not found at prefix: ${prefixPath}"
             }
-            def idxFiles = files("${parentDir.toRealPath()}/${prefixName}.*.ebwt*")
+            def idxFiles = files("${parentDir.toRealPath()}/${prefixName}.${globExt}")
             if (!idxFiles || idxFiles.isEmpty()) {
-                error "No Bowtie1 index files matched for ${prefixPath}"
+                error "No ${engineLabel} index files matched for ${prefixPath}"
             }
             return [prebuilt: true, channel: channel.value(tuple(prefixName, idxFiles))]
         }
@@ -954,20 +1097,34 @@ workflow {
         return [prebuilt: false, fasta: fastaPath]
     }
 
-    def structIdxSpec = resolveBowtieIndex.call(params.structure_rna_index, params.structure_rna_fasta, 'Structural RNA')
-    def teIdxSpec = resolveBowtieIndex.call(params.transposon_index, params.transposon_fasta, 'Transposon')
+    def structIdxSpec = resolveBowtieIndex.call(
+        params.structure_rna_index, params.structure_rna_fasta, 'Structural RNA', structureAligner
+    )
+    def teIdxSpec = resolveBowtieIndex.call(
+        params.transposon_index, params.transposon_fasta, 'Transposon', 'bowtie1'
+    )
 
     def structIndexCh = structIdxSpec.prebuilt
         ? structIdxSpec.channel
-        : BOWTIE_BUILD_STRUCTURAL_RNA(structIdxSpec.fasta, 'bm_structure_rna_index', pixiBin).index
+        : (structureAligner == 'bowtie2'
+            ? BOWTIE2_BUILD_STRUCTURAL_RNA(structIdxSpec.fasta, 'bm_structure_rna_index', pixiBin).index
+            : BOWTIE_BUILD_STRUCTURAL_RNA(structIdxSpec.fasta, 'bm_structure_rna_index', pixiBin).index)
 
     def teIndexCh = teIdxSpec.prebuilt
         ? teIdxSpec.channel
         : BOWTIE_BUILD_TRANSPOSON(teIdxSpec.fasta, 'bm_transposon_index', pixiBin).index
 
+    def genomeIdxSpec = null
+    if (rpmNormMode == 'genome_mapped') {
+        genomeIdxSpec = resolveBowtieIndex.call(
+            params.genome_index, params.genome_fasta, 'Genome', 'bowtie1'
+        )
+    }
+
     // Helper script paths
     def summarizeQcScript = checkedPath.call(projectDir, 'scripts/summarize_qc.py', 'summarize_qc.py', false, '', false)
     def filterScript = checkedPath.call(projectDir, 'scripts/bowtie_filter_sample.py', 'bowtie_filter_sample.py', false, '', false)
+    def countGenomeScript = checkedPath.call(projectDir, 'scripts/count_genome_mapped.py', 'count_genome_mapped.py', false, '', false)
     def mergeTsvScript = checkedPath.call(projectDir, 'scripts/merge_tsv.py', 'merge_tsv.py', false, '', false)
     def statsScript = checkedPath.call(projectDir, 'scripts/pirna_stats_sample.py', 'pirna_stats_sample.py', false, '', false)
     def teRpmScript = checkedPath.call(projectDir, 'scripts/transposon_rpm_sample.py', 'transposon_rpm_sample.py', false, '', false)
@@ -987,13 +1144,49 @@ workflow {
     downstreamQc = lengthMinSec != null ? qcOut.length_filtered_fastq : qcOut.qc_fastq
 
     // Stage 2: Structural RNA exclusion
-    structFiltered = FILTER_STRUCTURAL_RNA(downstreamQc, structIndexCh, filterScript, pixiBin, repoRoot)
+    structFiltered = FILTER_STRUCTURAL_RNA(
+        downstreamQc,
+        structIndexCh,
+        filterScript,
+        structureAligner,
+        structureBowtie2Args,
+        pixiBin,
+        repoRoot
+    )
     structCountsMerged = MERGE_STRUCTURAL_RNA_COUNTS(
         structFiltered.count.map { _sample, countFile -> countFile }.collect(),
         mergeTsvScript,
         pixiBin,
         repoRoot
     )
+
+    // Stage 2b: Optional genome mapping count for exogenous-contamination-free RPM denominator
+    def normCountsPerSample
+    def normCountsMerged
+    if (rpmNormMode == 'genome_mapped') {
+        def genomeIndexCh = genomeIdxSpec.prebuilt
+            ? genomeIdxSpec.channel
+            : BOWTIE_BUILD_GENOME(genomeIdxSpec.fasta, 'bm_genome_index', pixiBin).index
+        genomeMapped = COUNT_GENOME_MAPPED(
+            structFiltered.fastq,
+            genomeIndexCh,
+            countGenomeScript,
+            filterScript,
+            pixiBin,
+            repoRoot
+        )
+        genomeCountsMerged = MERGE_GENOME_MAPPED_COUNTS(
+            genomeMapped.count.map { _sample, countFile -> countFile }.collect(),
+            mergeTsvScript,
+            pixiBin,
+            repoRoot
+        )
+        normCountsPerSample = genomeMapped.count
+        normCountsMerged = genomeCountsMerged.tsv
+    } else {
+        normCountsPerSample = structFiltered.count
+        normCountsMerged = structCountsMerged.tsv
+    }
 
     // Stage 3: Transposon-derived piRNA selection
     teFiltered = FILTER_TRANSPOSON(structFiltered.fastq, teIndexCh, filterScript, pixiBin, repoRoot)
@@ -1018,7 +1211,7 @@ workflow {
     )
 
     // Stage 5: Transposon RPM quantification (per-sample then cohort aggregation)
-    rpmInputs = pirnaStats.collapsed.join(structFiltered.count)
+    rpmInputs = pirnaStats.collapsed.join(normCountsPerSample)
     teRpmPerSample = TRANSPOSON_RPM_SAMPLE(rpmInputs, teIndexCh, teRpmScript, pixiBin, repoRoot)
     aggRpm = AGGREGATE_TRANSPOSON_RPM(
         teRpmPerSample.te_rpm.collect(),
@@ -1036,7 +1229,7 @@ workflow {
 
         PLOT_LENGTH_DISTRIBUTION(
             mergedStats.length_dist,
-            structCountsMerged.tsv,
+            normCountsMerged,
             sampleMapFile,
             plotLengthScript,
             rBin,

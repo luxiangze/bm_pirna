@@ -2,15 +2,22 @@
 
 import gzip
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "workflow" / "smrna_pirna_workflow" / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "workflow" / "smrna_pirna_workflow" / "scripts"
+BUILD_REF_DIR = REPO_ROOT / "scripts" / "smRNA-seq"
+for extra_dir in (SCRIPTS_DIR, BUILD_REF_DIR):
+    if str(extra_dir) not in sys.path:
+        sys.path.insert(0, str(extra_dir))
 
 import aggregate_transposon_rpm  # noqa: E402
+import bowtie_filter_sample  # noqa: E402
+import build_structural_rna_reference  # noqa: E402
+import count_genome_mapped  # noqa: E402
 import merge_tsv  # noqa: E402
 import pirna_stats_sample  # noqa: E402
 import summarize_qc  # noqa: E402
@@ -229,6 +236,225 @@ class TestAggregateTransposonRpm(unittest.TestCase):
                 "te_class\ts1",
             )
             self.assertFalse((out_dir / "transposon_fold_change.tsv").exists())
+
+
+class TestStructuralRnaReferenceAndFiltering(unittest.TestCase):
+    """Integration tests for pure structural RNA builder, Bowtie2 filter, and genome counting."""
+
+    def test_build_structural_rna_reference_splices_cca_flanks_and_excludes_lncrna(self) -> None:
+        """Builder splices tRNA introns in 5'->3' order, adds CCA/5'-G/flanks, and drops lncRNA."""
+        # Construct synthetic chr1 with:
+        # 1) minus-strand intron-containing Gln tRNA near position 5 (tests 5' flank clamping)
+        # 2) plus-strand His tRNA + downstream rRNA with 3' overhang
+        # 3) lnc_RNA that must be ignored
+        exon1_seq = "GGGGATATAGCTCAGTGGTAGAGCATTCGACTGC"  # 34 nt 5' half
+        intron_seq = "TTTTTTTTTT"  # 10 nt intron
+        exon2_seq = "GGGTAGAGGCTCGGGTTCGATTCCCGGTACGGGAA"  # 35 nt 3' half
+        mature_trna = exon1_seq + exon2_seq
+
+        his_seq = "GCCGTGATCGTATAGTGGTTAGTACTCTGCGTTGTGGCCGCAGCAACCTCGGTTCGAATCCGAGTCACGGCA"
+        rrna_seq = "ACTCTCAGCGGTGGATCACTCGGCTCGTGCGTCGATGAAGAACGCAGCCAGCTGCGTGTTTAAATGTGAACTGCAGGACACATCGAGC"
+        lncrna_seq = "AACCTTGGCCAAGGTTAACCGGTTAACCTTGGCCAAGGTT"
+
+        rc = build_structural_rna_reference.reverse_complement
+        chr1_minus_trna_block = rc(exon2_seq) + rc(intron_seq) + rc(exon1_seq)
+        # Prefix 4 bp to verify left-flank clamping (1..4 instead of negative coordinate),
+        # pad spacers, then place His tRNA, rRNA, and lncRNA.
+        prefix = "ACGT"
+        trna_minus_start = len(prefix) + 1
+        trna_minus_end = trna_minus_start + len(chr1_minus_trna_block) - 1
+        ex2_start = trna_minus_start
+        ex2_end = ex2_start + len(exon2_seq) - 1
+        ex1_start = ex2_end + len(intron_seq) + 1
+        ex1_end = trna_minus_end
+
+        spacer1 = "CCCCCCCCCCCCCCCCCCCCCCCCC"
+        his_start = trna_minus_end + len(spacer1) + 1
+        his_end = his_start + len(his_seq) - 1
+
+        spacer2 = "GGGGGGGGGGGGGGGGGGGGGGGGG"
+        rrna_start = his_end + len(spacer2) + 1
+        rrna_end = rrna_start + len(rrna_seq) - 1
+        rrna_3p_flank = "GCTAAAAAAAAAAAAAAAAAAAAAAA"
+
+        lnc_start = rrna_end + len(rrna_3p_flank) + 1
+        lnc_end = lnc_start + len(lncrna_seq) - 1
+
+        chr1 = (
+            prefix
+            + chr1_minus_trna_block
+            + spacer1
+            + his_seq
+            + spacer2
+            + rrna_seq
+            + rrna_3p_flank
+            + lncrna_seq
+            + "TTTT"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            genome_fa = tmp / "genome.fa"
+            genome_fa.write_text(f">chr1\n{chr1}\n")
+
+            ncbi_gff = tmp / "ncbi.gff"
+            ncbi_gff.write_text(
+                "##gff-version 3\n"
+                f"chr1\tRefSeq\trRNA\t{rrna_start}\t{rrna_end}\t.\t+\t.\tID=rrna1;product=5.8S\n"
+                f"chr1\tRefSeq\texon\t{rrna_start}\t{rrna_end}\t.\t+\t.\tID=ex_rrna1;Parent=rrna1\n"
+                f"chr1\tRefSeq\tlnc_RNA\t{lnc_start}\t{lnc_end}\t.\t+\t.\tID=lnc1;product=test_lnc\n"
+                f"chr1\tRefSeq\texon\t{lnc_start}\t{lnc_end}\t.\t+\t.\tID=ex_lnc1;Parent=lnc1\n"
+            )
+
+            tscan_gff = tmp / "tscan.gff"
+            tscan_gff.write_text(
+                "##gff-version 3\n"
+                f"chr1\ttRNAscan-SE\ttRNA\t{trna_minus_start}\t{trna_minus_end}\t80.0\t-\t.\tID=chr1.trna1;isotype=Gln;anticodon=CTG\n"
+                f"chr1\ttRNAscan-SE\texon\t{ex1_start}\t{ex1_end}\t.\t-\t.\tID=chr1.trna1.ex1;Parent=chr1.trna1\n"
+                f"chr1\ttRNAscan-SE\texon\t{ex2_start}\t{ex2_end}\t.\t-\t.\tID=chr1.trna1.ex2;Parent=chr1.trna1\n"
+                f"chr1\ttRNAscan-SE\ttRNA\t{his_start}\t{his_end}\t75.0\t+\t.\tID=chr1.trna2;isotype=His;anticodon=GTG\n"
+                f"chr1\ttRNAscan-SE\texon\t{his_start}\t{his_end}\t.\t+\t.\tID=chr1.trna2.ex1;Parent=chr1.trna2\n"
+            )
+
+            out_fa = tmp / "pure_struct.fa"
+            summary_json = tmp / "summary.json"
+            summary = build_structural_rna_reference.build_structural_rna_reference(
+                genome_fasta=genome_fa,
+                ncbi_gff=ncbi_gff,
+                trnascan_gffs=[tscan_gff],
+                output_fasta=out_fa,
+                flank_bp=20,
+                summary_json=summary_json,
+            )
+
+            self.assertEqual(summary["ncbi_excluded_lncrna_features"], 1)
+            self.assertTrue(summary_json.is_file())
+            seqs = {
+                line.strip()
+                for line in out_fa.read_text().splitlines()
+                if line and not line.startswith(">")
+            }
+            self.assertIn(f"{mature_trna}CCA", seqs)
+            self.assertIn(f"G{his_seq}CCA", seqs)
+            # Clamped left flank includes the 4-bp prefix at start of chr1 plus intronic unspliced body.
+            expected_flanked_trna = rc(prefix + chr1_minus_trna_block + spacer1[:20])
+            self.assertIn(expected_flanked_trna, seqs)
+            self.assertTrue(any(f"{rrna_seq}GCT" in s for s in seqs))
+            self.assertFalse(any(lncrna_seq in s for s in seqs))
+            self.assertNotIn("lnc", out_fa.read_text().lower())
+
+    def test_bowtie2_structural_filter_removes_indel_and_cca_trf_keeps_pirna(self) -> None:
+        """Bowtie2 --end-to-end excludes 1-bp-deleted 5'-tRF and 3'-CCA tRF while keeping 27-nt 1U piRNA."""
+        # Realistic 5'-tRF (with T19 RT deletion), 3'-tRF with CCA, and unrelated 27-nt 1U piRNA.
+        mature_trna = "GGGGATATAGCTCAGTGGTAGAGCATTCGACTGCAGATCGGGGTAGAGGCTCGGGTTCGATTCCCGGTACGGGAA"
+        ref_trna_cca = f"{mature_trna}CCA"
+        trf_1bp_del = "GGGGATATAGCTCAGTGGAGAGCATTCGACTGC"  # missing T at pos 19
+        trf_3p_cca = "GAGGCTCGGGTTCGATTCCCGGTACGGGAACCA"  # last 30nt + CCA
+        genuine_pirna = "TAGCTGATCGATCGATGCTAGCTAGCA"  # 27nt 1U unrelated sequence
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ref_fa = tmp / "struct.fa"
+            ref_fa.write_text(f">trna1_CCA\n{ref_trna_cca}\n")
+            idx_prefix = tmp / "struct_bt2"
+            subprocess.run(
+                ["bowtie2-build", "--quiet", str(ref_fa), str(idx_prefix)],
+                check=True,
+            )
+
+            in_fq = tmp / "reads.fq.gz"
+            reads = [
+                ("del_trf", trf_1bp_del),
+                ("cca_trf", trf_3p_cca),
+                ("piRNA_1U", genuine_pirna),
+            ]
+            with gzip.open(in_fq, "wt") as handle:
+                for name, seq in reads:
+                    handle.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+            out_fq = tmp / "filtered.fq.gz"
+            count_tsv = tmp / "counts.tsv"
+            parsed_args = bowtie_filter_sample.parse_bowtie2_args("--very-sensitive -L 15 -N 1")
+            bowtie_filter_sample.validate_bowtie_index(idx_prefix, aligner="bowtie2")
+            bowtie_filter_sample.run_bowtie2_filter(
+                input_file=in_fq,
+                index=idx_prefix,
+                output_file=out_fq,
+                mode="exclude",
+                bowtie2_args=parsed_args,
+                threads=2,
+            )
+            in_cnt = bowtie_filter_sample.count_reads_seqkit(in_fq)
+            out_cnt = bowtie_filter_sample.count_reads_seqkit(out_fq)
+            bowtie_filter_sample.write_count_tsv(count_tsv, "s1", in_cnt, out_cnt)
+
+            self.assertEqual(in_cnt, 3)
+            self.assertEqual(out_cnt, 1)
+            with gzip.open(out_fq, "rt") as handle:
+                kept_lines = [line.strip() for line in handle]
+            self.assertEqual(kept_lines[1], genuine_pirna)
+            with self.assertRaises(ValueError):
+                bowtie_filter_sample.parse_bowtie2_args("--very-sensitive --local")
+
+    def test_count_genome_mapped_reads_and_summary_parser(self) -> None:
+        """Genome mapping count excludes exogenous reads from RPM denominator and handles empty FASTQ."""
+        bombyx_chr = (
+            "ACGTTAGCTAGCATCGATCGTAGCTAGCTGATCGATCGTAGCTAGCTAGCATCGATCG"
+            "TAGCTAGCTGATCGATCGATGCTAGCTAGCATCGATCGTAGCTAGCTGATCGATCGTA"
+        )
+        pirna_exact = bombyx_chr[10:37]
+        pirna_1mm = bombyx_chr[40:50] + ("A" if bombyx_chr[50] != "A" else "G") + bombyx_chr[51:67]
+        exogenous_myco = "GCCGACTTAGCTCAGCGGTAGAGCAGCTGGCTG"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            genome_fa = tmp / "genome.fa"
+            genome_fa.write_text(f">chr01\n{bombyx_chr}\n")
+            idx_prefix = tmp / "genome_bt"
+            subprocess.run(
+                ["bowtie-build", "--quiet", str(genome_fa), str(idx_prefix)],
+                check=True,
+            )
+
+            in_fq = tmp / "reads.fq.gz"
+            with gzip.open(in_fq, "wt") as handle:
+                for idx, seq in enumerate(
+                    [pirna_exact, pirna_1mm, exogenous_myco, exogenous_myco], start=1
+                ):
+                    handle.write(f"@r{idx}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+            out_tsv = tmp / "s1.genome.filter_count.tsv"
+            in_cnt, mapped_cnt = count_genome_mapped.count_genome_mapped_reads(
+                sample="s1",
+                input_file=in_fq,
+                index=idx_prefix,
+                mismatches=1,
+                threads=2,
+                output_file=out_tsv,
+            )
+            self.assertEqual((in_cnt, mapped_cnt), (4, 2))
+            lines = out_tsv.read_text().splitlines()
+            self.assertEqual(
+                lines, ["sample\tinput_reads\tfiltered_reads\tretained_pct", "s1\t4\t2\t50.00"]
+            )
+
+            empty_fq = tmp / "empty.fq.gz"
+            with gzip.open(empty_fq, "wb"):
+                pass
+            empty_tsv = tmp / "empty.genome.filter_count.tsv"
+            self.assertEqual(
+                count_genome_mapped.count_genome_mapped_reads(
+                    sample="empty",
+                    input_file=empty_fq,
+                    index=idx_prefix,
+                    mismatches=1,
+                    threads=1,
+                    output_file=empty_tsv,
+                ),
+                (0, 0),
+            )
+            with self.assertRaises(ValueError):
+                count_genome_mapped.parse_bowtie_summary("no stats lines")
 
 
 if __name__ == "__main__":

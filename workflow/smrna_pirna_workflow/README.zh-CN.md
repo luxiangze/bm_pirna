@@ -8,13 +8,14 @@
 
 ## 分析步骤
 
-1. **构建或复用 Bowtie1 索引（`BOWTIE_BUILD_*`，可选）**：提供 `--structure_rna_index` / `--transposon_index` 时直接复用现成索引；未提供时自动从 `--structure_rna_fasta` 和 `--transposon_fasta` 建索引。
+1. **构建或复用比对索引（`BOWTIE_BUILD_*` / `BOWTIE2_BUILD_STRUCTURAL_RNA`，可选）**：提供 `--structure_rna_index` / `--transposon_index` / `--genome_index` 时直接复用现成索引；未提供时自动从对应 FASTA 构建。默认纯结构 RNA 库为 `data/external/bm_ncbi/bm_structural_rna_trna_cca_flank20.fa`（由 `scripts/smRNA-seq/build_structural_rna_reference.py` 生成：合并 tRNAscan-SE 核/线粒体及 NCBI RefSeq 结构 RNA 注释，完成内含子剪接、3' 端补 `CCA`、tRNA-His 5' 端补 `G` 及上下游 ±20 bp 侧翼，且彻底剔除 `lncRNA`）。
 2. **质控与长度筛选（`SMRNA_QC`、`QC_SUMMARY`）**：运行 FastQC（可选）、`cutadapt` 去接头/质量修剪及主长度过滤（默认 `18–37 nt`）、`seqkit seq` 二级长度过滤（默认 `23–35 nt`），汇总生成 `cutadapt_summary.tsv` 和 MultiQC 报告。
-3. **结构 RNA 过滤（`FILTER_STRUCTURAL_RNA`、`MERGE_STRUCTURAL_RNA_COUNTS`）**：用 `bowtie -v 1 --best --un` 剔除 tRNA/snRNA/snoRNA/rRNA/lncRNA 等结构 RNA，输出去结构 RNA 后的 FASTQ 与 `structure_rna_filtered/filtered_read_counts.tsv`（作为后续 RPM 定量文库大小）。
-4. **转座子来源 piRNA 筛选（`FILTER_TRANSPOSON`、`MERGE_TRANSPOSON_FILTER_COUNTS`）**：保留比对到转座子文库的 reads（默认 `-v 3 --best --al`，与 `notebooks/bm_pirna_smrna-seq.ipynb` 保持一致；如需零错配可传 `--transposon_filter_mismatches 0`）。
-5. **piRNA 序列统计（`PIRNA_STATS_SAMPLE`、`MERGE_PIRNA_STATS`）**：统计各样本及汇总的长度分布、第 1 位（1U）/第 10 位（10A）碱基偏好、碱基组成，并生成去重塌缩后的 `>rank-count` FASTA。
-6. **转座子 RPM 与倍数变化计算（`TRANSPOSON_RPM_SAMPLE`、`AGGREGATE_TRANSPOSON_RPM`）**：用 `bowtie -v 1 -a --best --strata` 比对塌缩 FASTA，按比对位点数均分多重比对 reads，并以结构 RNA 过滤后的 `filtered_reads` 计算 RPM；指定 `--te_class` 时汇总一级/二级 TE 分类 RPM 矩阵，指定 `--sample_map` 时按分组均值计算 Fold Change 与 `log2FC`。
-7. **R 可视化绘图（`PLOT_LENGTH_DISTRIBUTION`、`PLOT_NT_DISTRIBUTION`、`PLOT_TE_RPM`）**：提供 `--sample_map` 且未开启 `--skip_plots` 时自动生成长度分布、1U/10A 碱基偏好与 TE 分类 RPM 图表。
+3. **结构 RNA 过滤（`FILTER_STRUCTURAL_RNA`、`MERGE_STRUCTURAL_RNA_COUNTS`）**：默认采用 `bowtie2`（`--end-to-end --very-sensitive -L 15 -N 1`）过滤纯结构 RNA 库（兼容修饰碱基 1-bp 反转录跳读缺失；也可改 `--structure_rna_aligner bowtie1`），输出去结构 RNA FASTQ 与 `structure_rna_filtered/filtered_read_counts.tsv`。
+4. **基因组比对文库计数（`COUNT_GENOME_MAPPED`、`MERGE_GENOME_MAPPED_COUNTS`，默认 `--rpm_norm_mode genome_mapped`）**：用 `bowtie -v 1 -k 1` 将去结构 RNA 后的 reads 比对到家蚕参考基因组（统计比对总数），生成 `genome_mapped/filtered_read_counts.tsv` 作为默认 TE RPM 归一化分母，避免外源微生物/支原体序列抬高分母（如需切回原分母可传 `--rpm_norm_mode structure_filtered`）。
+5. **转座子来源 piRNA 筛选（`FILTER_TRANSPOSON`、`MERGE_TRANSPOSON_FILTER_COUNTS`）**：保留比对到转座子文库的 reads（默认 `-v 3 --best --al`，与 `notebooks/bm_pirna_smrna-seq.ipynb` 保持一致；如需零错配可传 `--transposon_filter_mismatches 0`）。
+6. **piRNA 序列统计（`PIRNA_STATS_SAMPLE`、`MERGE_PIRNA_STATS`）**：统计各样本及汇总的长度分布、第 1 位（1U）/第 10 位（10A）碱基偏好、碱基组成，并生成去重塌缩后的 `>rank-count` FASTA。
+7. **转座子 RPM 与倍数变化计算（`TRANSPOSON_RPM_SAMPLE`、`AGGREGATE_TRANSPOSON_RPM`）**：用 `bowtie -v 1 -a --best --strata` 比对塌缩 FASTA，按比对位点数均分多重比对 reads，并按 `--rpm_norm_mode`（默认 `genome_mapped/filtered_read_counts.tsv`）计算 RPM；指定 `--te_class` 时汇总一级/二级 TE 分类 RPM 矩阵，指定 `--sample_map` 时按分组均值计算 Fold Change 与 `log2FC`。
+8. **R 可视化绘图（`PLOT_LENGTH_DISTRIBUTION`、`PLOT_NT_DISTRIBUTION`、`PLOT_TE_RPM`）**：提供 `--sample_map` 且未开启 `--skip_plots` 时自动生成长度分布、1U/10A 碱基偏好与 TE 分类 RPM 图表。
 
 ## 快速运行示例
 
@@ -72,8 +73,9 @@ nextflow run workflow/smrna_pirna_workflow \
 
 - `qc/`（开启 `--save_qc_fastq` 时）：`<sample>.fq.gz` 与 `<length_filter>_length_filtered/<sample>.fq.gz`
 - `qc_reports/`：`fastqc/`、`cutadapt/`（`*.cutadapt.json`、`cutadapt_summary.tsv`）、`multiqc/multiqc_report.html`
-- `bowtie_index/`（从 FASTA 建索引时）：`<prefix>.*.ebwt*`
+- `bowtie_index/` / `bowtie2_index/`（从 FASTA 建索引时）：`<prefix>.*.ebwt*` / `<prefix>.*.bt2*`
 - `structure_rna_filtered/`：`<sample>.fq.gz`、`filtered_read_counts.tsv`
+- `genome_mapped/`（开启 `--rpm_norm_mode genome_mapped` 时）：`filtered_read_counts.tsv`（默认 TE RPM 归一化分母）
 - `transposon_filtered/`：`<sample>.transposon.fq.gz`、`filtered_read_counts.tsv`
 - `pirna_stats/`：`summary_stats.tsv`、`length_distribution.tsv`、`first_nt_distribution.tsv`、`tenth_nt_distribution.tsv`、`nt_composition.tsv`、`collapsed/<sample>.fa`
 - `transposon_rpm/`：`transposon_rpm_matrix.tsv`、`transposon_count_matrix.tsv`、TE 分类矩阵（指定 `--te_class` 时）、`transposon_fold_change.tsv` 与 `fc_*_vs_*.tsv`（指定 `--sample_map` 时）
