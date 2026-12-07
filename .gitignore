@@ -32,6 +32,12 @@ workflow/RNA-seq_workflow/*
 !workflow/RNAdiff_workflow_ncbi_20260311/
 workflow/RNAdiff_workflow_ncbi_20260311/*
 !workflow/RNAdiff_workflow_ncbi_20260311/nf-params.json
+!workflow/pre_pirna_workflow/
+workflow/pre_pirna_workflow/.nextflow/
+workflow/pre_pirna_workflow/.nextflow.log*
+workflow/pre_pirna_workflow/work/
+workflow/pre_pirna_workflow/results/
+
 
 ## Renv
 /renv/*
