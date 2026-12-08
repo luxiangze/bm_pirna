@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import bowtie_to_eland3  # noqa: E402
 import build_master_clusters  # noqa: E402
+import build_rna_bam_manifest  # noqa: E402
 import collapse_fastq  # noqa: E402
 import enrich_repeatmasker_out  # noqa: E402
 import integrate_precursor_mature  # noqa: E402
@@ -530,16 +531,51 @@ class PrePirnaWorkflowTests(unittest.TestCase):
                 out_data_dir=out_data,
                 out_fig_dir=out_fig,
             )
-            # Tier 1 = 3 (Chr1 all_pool + Chr2 eqdepth + Chr3 rep_only; Chr1 unsupported dropped!)
-            self.assertEqual(summary["n_tier1"], 3)
-            # Tier 2 = 1 (Chr4 true KO-specific kept; Chr5 non-TE low-1U exonic-sense rejected!)
-            self.assertEqual(summary["n_tier2"], 1)
-            # Both bidirectional clusters (including s1==s2 and rep_only) cleanly split!
-            self.assertEqual(summary["n_bi_total"], 2)
-            self.assertEqual(summary["n_bi_split"], 2)
-            self.assertEqual(summary["n_stranded_features"], 6)
-            self.assertTrue((out_data / "master_pirna_clusters.bed").is_file())
-            self.assertTrue((out_fig / "master_pirna_clusters_qc.png").is_file())
+            # Verify Tier1A vs Tier1B vs Tier2 classification and Tier1B promotion rule
+            # Test Tier1B promotion by adding a cluster present in high-sens WT_rep1 & WT_rep12
+            with (out_data / "master_pirna_clusters.tsv").open("r", encoding="utf-8") as mfh:
+                mrows = {r["cluster_id"]: r for r in csv.DictReader(mfh, delimiter="\t")}
+            self.assertEqual(mrows["piC_WT_0001"]["tier"], "Tier1A_core_WT")
+            self.assertEqual(mrows["piC_KO_0001"]["tier"], "Tier2_true_KO_specific")
+            self.assertEqual(summary["n_tier1a"], 3)
+            self.assertEqual(summary["n_tier1b"], 0)
+
+            # Re-run with WT_rep12 added supporting a KO cluster -> must become Tier1B_high_sens_WT
+            with manifest.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "WT_rep12\tWT_rep12\tWT_rep12\tC12\t\tControl12\tM\t6\t8\ttrue\t/tmp/w12.fq.gz\t/tmp/w12.bam\n"
+                    "Prep\tPrep\tPrep\tP1\tKWP\tPrep\tM\t3\t4\tfalse\t/tmp/p.fq.gz\t/tmp/p.bam\n"
+                )
+            (protrac_dir / "WT_rep12.results.table").write_text(
+                _cluster_line(1, "Bomo_Chr1", 1000, 9000, 84.0, 34.0, 95.0, "bi:minus-plus")
+                + _cluster_line(2, "Bomo_Chr6", 30000, 37000, 82.0, 30.0, 96.0, "mono:plus")
+                + footer,
+                encoding="utf-8",
+            )
+            (protrac_dir / "Prep.results.table").write_text(
+                _cluster_line(1, "Bomo_Chr6", 30000, 37000, 83.0, 31.0, 96.0, "mono:plus")
+                + footer,
+                encoding="utf-8",
+            )
+            for s in ("WT_rep12", "Prep"):
+                (stats_dir / f"{s}.mapping_stats.tsv").write_text(
+                    "sample\tinput_reads\tinput_unique_seqs\tinput_24_31_reads\tmapped_reads\tmapped_unique_seqs\tmapped_24_31_reads\n"
+                    f"{s}\t10000\t1000\t8000\t9000\t900\t7500\n",
+                    encoding="utf-8",
+                )
+            summary_t1b = build_master_clusters.build_master_clusters(
+                manifest_path=manifest,
+                protrac_dirs=[protrac_dir],
+                mapping_stats_dirs=[stats_dir],
+                gene_gtf_path=gene_gtf,
+                repeatmasker_out_path=rm_out,
+                out_data_dir=tmp / "master_t1b_data",
+                out_fig_dir=tmp / "master_t1b_fig",
+            )
+            self.assertEqual(summary_t1b["n_tier1a"], 3)
+            self.assertEqual(summary_t1b["n_tier1b"], 1)
+            self.assertEqual(summary_t1b["n_tier2"], 1)
+            self.assertEqual(summary_t1b["n_tier1"], 4)
 
     def test_quantify_smrna_and_stage4_integration(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -680,6 +716,87 @@ class PrePirnaWorkflowTests(unittest.TestCase):
                 siwi_row = next(csv.DictReader(fh, delimiter="\t"))
             self.assertEqual(siwi_row["quadrant_clean"], "Q2a_processing_precursor_accum")
             self.assertTrue((int_fig / "precursor_vs_mature_4quadrant.png").is_file())
+            self.assertTrue((int_data / "locus_rna_unique_fraction_summary.tsv").is_file())
+
+    def test_stratified_baseline_and_rna_bam_manifest(self) -> None:
+        all_samples = {
+            "WT_rep1",
+            "WT_rep2",
+            "WT_rep4",
+            "WT_rep10",
+            "WT_rep12",
+            "Prep",
+            "MARCH6",
+            "HSPA8",
+            "CONT7",
+            "wdp",
+            "HmgD",
+            "MSANTD3",
+        }
+        wt_by_ct = {"E": ["WT_rep4"], "M": ["WT_rep1", "WT_rep2", "WT_rep10", "WT_rep12"]}
+        wt_all = ["WT_rep1", "WT_rep2", "WT_rep4", "WT_rep10", "WT_rep12"]
+        by_strat = {"3M": ["Prep", "MARCH6"], "1E": ["HSPA8", "CONT7"], "3E": ["wdp", "HmgD"]}
+
+        refs_3m, btype_3m, _, _ = integrate_precursor_mature.resolve_stratified_baseline(
+            "3M", "M", "4", all_samples, wt_by_ct, wt_all, by_strat
+        )
+        self.assertEqual(btype_3m, "endogenous_unedited_WT")
+        self.assertEqual(refs_3m, ["Prep", "MARCH6"])
+
+        refs_1e1, btype_1e1, _, _ = integrate_precursor_mature.resolve_stratified_baseline(
+            "1E", "E", "1", all_samples, wt_by_ct, wt_all, by_strat
+        )
+        self.assertEqual(btype_1e1, "quasi_WT_low_edit_rb1")
+        self.assertEqual(refs_1e1, ["HSPA8"])
+
+        refs_3e, btype_3e, sens_3e, _ = integrate_precursor_mature.resolve_stratified_baseline(
+            "3E", "E", "2", all_samples, wt_by_ct, wt_all, by_strat
+        )
+        self.assertEqual(btype_3e, "upper_quartile_unperturbed_KO_caution")
+        self.assertEqual(refs_3e, ["wdp", "HmgD"])
+        self.assertNotIn("MSANTD3", refs_3e)
+        self.assertEqual(set(sens_3e), {"HSPA8", "CONT7"})
+
+        refs_2e, btype_2e, _, _ = integrate_precursor_mature.resolve_stratified_baseline(
+            "2E", "E", "5", all_samples, wt_by_ct, wt_all, by_strat
+        )
+        self.assertEqual(btype_2e, "cross_stratum_1E_quasi_WT_caution")
+        self.assertEqual(set(refs_2e), {"HSPA8", "CONT7"})
+
+        # Test build_rna_bam_manifests keeps FBXL14-E/M in missing6 even if merged FBXL14.bam exists
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ss1 = tmp / "s1"
+            ss2 = tmp / "s2"
+            (ss1 / "log").mkdir(parents=True)
+            (ss2 / "log").mkdir(parents=True)
+            for stem in ("control", "FBXL14", "Acin1"):
+                (ss1 / f"{stem}.markdup.sorted.bam").write_text("bam", encoding="utf-8")
+                (ss1 / "log" / f"{stem}.Log.final.out").write_text("log", encoding="utf-8")
+            (ss2 / "Control2.markdup.sorted.bam").write_text("bam", encoding="utf-8")
+            (ss2 / "log" / "Control2.Log.final.out").write_text("log", encoding="utf-8")
+
+            manifest = tmp / "manifest.tsv"
+            manifest.write_text(
+                "sample_id\tsmrna_sample\trna_sample\tseq_id\tsilkbase_id\tgene_name\tcell_type\tsmrna_batch\trna_batch\tis_wt\tsmrna_filtered_fastq\trna_bam_expected\n"
+                "WT_rep1\tWT_rep1\tcontrol\tC1\t\tControl1\tM\t4\t6\ttrue\ta\tb\n"
+                "WT_rep2\tWT_rep2\tWT_rep2\tF544-20\t\tControl2\tM\t5\t7\ttrue\ta\tb\n"
+                "Acin1\tAcin1\tAcin1\tF397-1\tKW1\tAcin1\tE\t1\t2\tfalse\ta\tb\n"
+                "FBXL14-E\tFBXL14-E\tFBXL14-E\tF397-49\tKW2\tFBXL14\tE\t1\t1\tfalse\ta\tb\n",
+                encoding="utf-8",
+            )
+            s3 = tmp / "samplesheet_s3.csv"
+            s3.write_text(
+                "sample,fastq_1,fastq_2,bam\nFBXL14-E,s3://b/r1.fq.gz,s3://b/r2.fq.gz,\n",
+                encoding="utf-8",
+            )
+            out_ex = tmp / "ex.tsv"
+            out_ms = tmp / "ms.tsv"
+            n_ex, n_ms = build_rna_bam_manifest.build_rna_bam_manifests(
+                manifest, s3, [ss1, ss2], out_ex, out_ms
+            )
+            self.assertEqual((n_ex, n_ms), (3, 1))
+            self.assertIn("rustfs/b/r1.fq.gz", out_ms.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

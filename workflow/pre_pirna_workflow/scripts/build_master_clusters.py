@@ -66,6 +66,20 @@ from summarize_wt_protrac import (  # noqa: E402
 
 LOGGER = logging.getLogger("build_master_clusters")
 
+# High-sensitivity WT and a8ce6030-validated endogenous/quasi-WT reference panels used to separate
+# constitutive high-sensitivity WT clusters (Tier1B_high_sens_WT) from true KO-specific loci.
+HIGH_SENS_TRUE_WTS = ("WT_rep1", "WT_rep12")
+M3_ENDOGENOUS_WTS = ("Prep", "MARCH6", "KWMTBOMO05502")
+E1_QUASI_WTS = (
+    "HSPA8",
+    "HSP70-3",
+    "Sec13",
+    "KWMTBOMO04400",
+    "CONT7",
+    "Prp18",
+    "KWMTBOMO01431",
+)
+
 
 @dataclass
 class CandidateCluster:
@@ -87,6 +101,9 @@ class CandidateCluster:
     pct_main_strand: float
     supporting_ko_samples: list[str]
     tier2_subtype: str = "wt_baseline"
+    tier_group: str = "Tier1_WT"
+    high_sens_wt_samples: tuple[str, ...] = ()
+    n_high_sens_wt_support: int = 0
 
 
 def _find_sample_file(search_dirs: list[Path], filename: str) -> Path | None:
@@ -222,7 +239,8 @@ def _merge_adjacent_same_strand_candidates(
                     supporting_ko_samples=ko_sups,
                     tier2_subtype=(
                         "multi_KO"
-                        if cur.tier == "Tier2_KO_specific" and len(ko_sups) >= 2
+                        if cur.tier in {"Tier2_KO_specific", "Tier2_true_KO_specific"}
+                        and len(ko_sups) >= 2
                         else cur.tier2_subtype
                     ),
                 )
@@ -416,12 +434,19 @@ def _plot_master_qc(
 
     # Panel A: Tier & Origin composition
     ax_a = axes[0, 0]
-    origin_counts = Counter(str(r["origin"]) for r in master_rows)
-    t1_rows = [r for r in master_rows if r["tier"] == "Tier1_WT_consensus"]
-    t2_rows = [r for r in master_rows if r["tier"] == "Tier2_KO_specific"]
-    cats = sorted(origin_counts.keys())
-    vals = [origin_counts[k] for k in cats]
-    cols = [OKABE_BLUE if "WT" in k or "wt_" in k else OKABE_VERMILION for k in cats]
+    t1a_rows = [r for r in master_rows if r["tier"] == "Tier1A_core_WT"]
+    t1b_rows = [r for r in master_rows if r["tier"] == "Tier1B_high_sens_WT"]
+    t2_rows = [r for r in master_rows if r["tier"] == "Tier2_true_KO_specific"]
+    tier_bars = [
+        ("Tier1A: WT_all_pooled", sum(1 for r in t1a_rows if r["origin"] == "WT_all_pooled"), OKABE_BLUE),
+        ("Tier1A: WT_eqdepth_pooled", sum(1 for r in t1a_rows if r["origin"] == "WT_eqdepth_pooled"), OKABE_BLUE),
+        ("Tier1A: wt_rep_only", sum(1 for r in t1a_rows if r["origin"] == "wt_rep_only_candidate"), OKABE_BLUE),
+        ("Tier1B: high_sens_WT", len(t1b_rows), OKABE_SKY),
+        ("Tier2: true_KO_specific", len(t2_rows), OKABE_VERMILION),
+    ]
+    cats = [b[0] for b in tier_bars if b[1] > 0 or "Tier1B" in b[0] or "Tier2" in b[0]]
+    vals = [b[1] for b in tier_bars if b[0] in cats]
+    cols = [b[2] for b in tier_bars if b[0] in cats]
     ax_a.barh(list(range(len(cats))), vals, color=cols, edgecolor="black", linewidth=0.5)
     ax_a.set_yticks(list(range(len(cats))))
     ax_a.set_yticklabels(cats, fontsize=8)
@@ -431,14 +456,15 @@ def _plot_master_qc(
     for y, v in enumerate(vals):
         ax_a.text(v + max([5, *vals]) * 0.02, y, str(v), va="center", fontsize=8)
     ax_a.set_title(
-        f"A. Master Reference Composition (Tier1={len(t1_rows)}, Tier2={len(t2_rows)})"
+        f"A. Master Reference Tiers (1A={len(t1a_rows)}, 1B={len(t1b_rows)}, Tier2={len(t2_rows)})"
     )
 
-    # Panel B: 1U% vs 10A% scatter colored by Tier
+    # Panel B: 1U% vs 10A% scatter colored by Tier (legend in lower-left empty QC region)
     ax_b = axes[0, 1]
     for rows, col, lbl, marker in (
-        (t1_rows, OKABE_BLUE, f"Tier 1 WT (n={len(t1_rows)})", "o"),
-        (t2_rows, OKABE_VERMILION, f"Tier 2 KO-specific (n={len(t2_rows)})", "^"),
+        (t1a_rows, OKABE_BLUE, f"Tier 1A core WT (n={len(t1a_rows)})", "o"),
+        (t1b_rows, OKABE_SKY, f"Tier 1B high-sens WT (n={len(t1b_rows)})", "s"),
+        (t2_rows, OKABE_VERMILION, f"Tier 2 true KO-specific (n={len(t2_rows)})", "^"),
     ):
         if not rows:
             continue
@@ -460,7 +486,7 @@ def _plot_master_qc(
     ax_b.set_xlabel("Reads with 1U (%)")
     ax_b.set_ylabel("Reads with 10A (%)")
     ax_b.set_title("B. 1U vs 10A Nucleotide Bias by Tier")
-    ax_b.legend(loc="upper right", frameon=False, fontsize=8)
+    ax_b.legend(loc="lower left", frameon=True, framealpha=0.9, edgecolor="#CCCCCC", fontsize=8)
 
     # Panel C: Per-sample predicted cluster count distribution (WT vs KO)
     ax_c = axes[1, 0]
@@ -534,6 +560,9 @@ def build_master_clusters(
     merge_distance: int = 500,
     ko_min_1u_or_10a: float = 50.0,
     ko_min_24_31: float = 75.0,
+    high_sens_true_wts: tuple[str, ...] = HIGH_SENS_TRUE_WTS,
+    m3_endogenous_wts: tuple[str, ...] = M3_ENDOGENOUS_WTS,
+    e1_quasi_wts: tuple[str, ...] = E1_QUASI_WTS,
     allow_partial_samples: bool = False,
 ) -> dict[str, int]:
     """Synthesize Tier 1 WT + Tier 2 KO-specific Master piRNA Cluster Reference."""
@@ -608,6 +637,9 @@ def build_master_clusters(
                 "gene_name": row["gene_name"],
                 "silkbase_id": row["silkbase_id"],
                 "cell_type": row["cell_type"],
+                "smrna_batch": row.get("smrna_batch", ""),
+                "rna_batch": row.get("rna_batch", ""),
+                "stratum": f"{row.get('smrna_batch', '')}{row['cell_type']}",
                 "is_wt": "true" if is_wt else "false",
                 "input_reads": input_reads,
                 "mapped_reads": mapped_reads,
@@ -652,7 +684,7 @@ def build_master_clusters(
         if len(sups) >= wt_min_pool_support:
             tier1_raw.append(
                 CandidateCluster(
-                    tier="Tier1_WT_consensus",
+                    tier="Tier1A_core_WT",
                     origin="WT_all_pooled",
                     chrom=c.chrom,
                     start=c.start,
@@ -684,7 +716,7 @@ def build_master_clusters(
         if len(sups) >= wt_min_pool_support:
             tier1_raw.append(
                 CandidateCluster(
-                    tier="Tier1_WT_consensus",
+                    tier="Tier1A_core_WT",
                     origin="WT_eqdepth_pooled",
                     chrom=c.chrom,
                     start=c.start,
@@ -721,7 +753,7 @@ def build_master_clusters(
         s1, s2 = _consensus_split_coords(members, dom_dir, ms, me)
         tier1_raw.append(
             CandidateCluster(
-                tier="Tier1_WT_consensus",
+                tier="Tier1A_core_WT",
                 origin="wt_rep_only_candidate",
                 chrom=chrom,
                 start=ms,
@@ -793,7 +825,7 @@ def build_master_clusters(
         s1, s2 = _consensus_split_coords(members, dom_dir, ms, me)
         tier2_candidates.append(
             CandidateCluster(
-                tier="Tier2_KO_specific",
+                tier="Tier2_true_KO_specific",
                 origin="KO_specific_de_repressed",
                 chrom=chrom,
                 start=ms,
@@ -816,11 +848,26 @@ def build_master_clusters(
         tier2_candidates, merge_distance=merge_distance
     )
 
-    # Assemble final annotated master rows
+    # Assemble final annotated master rows with Tier1A / Tier1B / Tier2 stratification.
     wt_cell_by_sample = {r["smrna_sample"]: r["cell_type"] for r in wt_samples}
     ko_cell_by_sample = {r["smrna_sample"]: r["cell_type"] for r in ko_samples}
 
+    def _ref_hits(
+        ref_names: tuple[str, ...], source_map: dict[str, list[ProtracCluster]], chrom: str, s: int, e: int
+    ) -> list[str]:
+        hits: list[str] = []
+        for ref_s in ref_names:
+            clist = source_map.get(ref_s)
+            if clist and any(
+                c.chrom == chrom and interval_overlap_bp(s, e, c.start, c.end) > 0 for c in clist
+            ):
+                hits.append(ref_s)
+        return hits
+
     master_rows: list[dict[str, object]] = []
+    tier1b_supporting_by_sample: Counter[str] = Counter()
+    tier2_supporting_by_sample: Counter[str] = Counter()
+
     for tier_prefix, cand_list in (("piC_WT", tier1_merged), ("piC_KO", tier2_merged)):
         for idx, cand in enumerate(cand_list, start=1):
             cid = f"{tier_prefix}_{idx:04d}"
@@ -834,6 +881,45 @@ def build_master_clusters(
                     for c in clist
                 )
             )
+            hi_wt_hits = _ref_hits(
+                high_sens_true_wts, indiv_wt_clusters, cand.chrom, cand.start, cand.end
+            )
+            m3_endo_hits = _ref_hits(
+                m3_endogenous_wts, indiv_ko_clusters, cand.chrom, cand.start, cand.end
+            )
+            e1_quasi_hits = _ref_hits(
+                e1_quasi_wts, indiv_ko_clusters, cand.chrom, cand.start, cand.end
+            )
+            combined_hi_refs = hi_wt_hits + m3_endo_hits + e1_quasi_hits
+
+            if cand.tier == "Tier1A_core_WT":
+                resolved_tier = "Tier1A_core_WT"
+                resolved_group = "Tier1_WT"
+                resolved_subtype = cand.tier2_subtype
+            else:
+                is_tier1b = (
+                    (len(hi_wt_hits) >= 2)
+                    or (
+                        len(hi_wt_hits) >= 1
+                        and (len(m3_endo_hits) >= 1 or len(e1_quasi_hits) >= 2)
+                    )
+                    or (len(m3_endo_hits) >= 2)
+                    or (len(e1_quasi_hits) >= 4)
+                    or (len(ko_sups_all) >= 40)
+                )
+                if is_tier1b:
+                    resolved_tier = "Tier1B_high_sens_WT"
+                    resolved_group = "Tier1_WT"
+                    resolved_subtype = "high_sens_wt_constitutive"
+                    for s in cand.supporting_ko_samples:
+                        tier1b_supporting_by_sample[s] += 1
+                else:
+                    resolved_tier = "Tier2_true_KO_specific"
+                    resolved_group = "Tier2_KO_specific"
+                    resolved_subtype = "multi_KO" if len(ko_sups_all) >= 2 else "single_KO"
+                    for s in cand.supporting_ko_samples:
+                        tier2_supporting_by_sample[s] += 1
+
             gen_ctx, overlap_genes, exon_ov_bp, exon_ov_frac = classify_genomic_context(
                 cand.chrom, cand.start, cand.end, cand.directionality, exon_index, gene_index
             )
@@ -852,8 +938,9 @@ def build_master_clusters(
                 {
                     "cluster_id": cid,
                     "unstranded_locus_id": "",  # Filled after GTF export
-                    "tier": cand.tier,
-                    "tier2_subtype": cand.tier2_subtype,
+                    "tier": resolved_tier,
+                    "tier_group": resolved_group,
+                    "tier2_subtype": resolved_subtype,
                     "origin": cand.origin,
                     "chrom": cand.chrom,
                     "start": cand.start,
@@ -873,6 +960,10 @@ def build_master_clusters(
                     "n_wt_E_support": sum(1 for s in wt_sups if wt_cell_by_sample.get(s) == "E"),
                     "n_wt_M_support": sum(1 for s in wt_sups if wt_cell_by_sample.get(s) == "M"),
                     "wt_supporting_samples": ";".join(wt_sups) if wt_sups else "none",
+                    "n_high_sens_wt_support": len(combined_hi_refs),
+                    "high_sens_wt_samples": ";".join(combined_hi_refs)
+                    if combined_hi_refs
+                    else "none",
                     "n_ko_support": len(ko_sups_all),
                     "n_ko_E_support": sum(
                         1 for s in ko_sups_all if ko_cell_by_sample.get(s) == "E"
@@ -911,13 +1002,11 @@ def build_master_clusters(
     for row in master_rows:
         row["unstranded_locus_id"] = cluster_to_unstranded[str(row["cluster_id"])]
 
-    # Add per-sample Tier 2 hit count to sample_summary_rows
-    ko_t2_counter: Counter[str] = Counter()
-    for cand in tier2_merged:
-        for s in cand.supporting_ko_samples:
-            ko_t2_counter[s] += 1
+    # Add per-sample Tier1B and Tier2_true_KO_specific hit counts to sample_summary_rows
     for srow in sample_summary_rows:
-        srow["n_tier2_ko_specific_loci"] = ko_t2_counter.get(str(srow["sample"]), 0)
+        sname = str(srow["sample"])
+        srow["n_tier1b_loci"] = tier1b_supporting_by_sample.get(sname, 0)
+        srow["n_tier2_ko_specific_loci"] = tier2_supporting_by_sample.get(sname, 0)
 
     # Write TSV tables
     master_tsv = out_data_dir / "master_pirna_clusters.tsv"
@@ -956,8 +1045,12 @@ def build_master_clusters(
         is not None
     )
 
-    total_bp_t1 = sum(int(r["length_bp"]) for r in master_rows if r["tier"] == "Tier1_WT_consensus")
-    total_bp_t2 = sum(int(r["length_bp"]) for r in master_rows if r["tier"] == "Tier2_KO_specific")
+    t1a_final = [r for r in master_rows if r["tier"] == "Tier1A_core_WT"]
+    t1b_final = [r for r in master_rows if r["tier"] == "Tier1B_high_sens_WT"]
+    t2_final = [r for r in master_rows if r["tier"] == "Tier2_true_KO_specific"]
+    total_bp_t1a = sum(int(r["length_bp"]) for r in t1a_final)
+    total_bp_t1b = sum(int(r["length_bp"]) for r in t1b_final)
+    total_bp_t2 = sum(int(r["length_bp"]) for r in t2_final)
     n_masc = sum(1 for r in master_rows if bool(r["overlaps_masc_locus"]))
 
     summary_md = out_data_dir / "master_cluster_summary.md"
@@ -971,16 +1064,18 @@ def build_master_clusters(
         f"- Pools used: {', '.join(sorted(pool_clusters.keys()))}",
         "",
         "## 2. Master Reference Tiers",
-        f"- **Tier 1 (WT Consensus)**: **{len(tier1_merged)}** clusters ({total_bp_t1:,} bp) "
+        f"- **Tier 1A (Core WT Consensus)**: **{len(t1a_final)}** clusters ({total_bp_t1a:,} bp) "
         f"[raw pre-merge sources: `WT_all_pooled`={n_from_all_pool}, "
         f"`WT_eqdepth_pooled`={n_from_eqdepth}, `wt_rep_only_candidate`={n_from_rep_only}; "
         f"same-strand merge distance={merge_distance} bp].",
-        f"- **Tier 2 (KO-Specific / De-repressed)**: **{len(tier2_merged)}** clusters ({total_bp_t2:,} bp) "
-        f"[multi_KO={sum(1 for c in tier2_merged if c.tier2_subtype == 'multi_KO')}, "
-        f"single_KO={sum(1 for c in tier2_merged if c.tier2_subtype == 'single_KO')}; "
+        f"- **Tier 1B (High-Sensitivity WT / Endogenous-WT Constitutive)**: **{len(t1b_final)}** clusters ({total_bp_t1b:,} bp).",
+        f"- **Tier 2 (True KO-Specific / De-repressed)**: **{len(t2_final)}** clusters ({total_bp_t2:,} bp) "
+        f"[multi_KO={sum(1 for r in t2_final if r['tier2_subtype'] == 'multi_KO')}, "
+        f"single_KO={sum(1 for r in t2_final if r['tier2_subtype'] == 'single_KO')}; "
         f"QC rejected={dict(ko_qc_reject_counts)}].",
         f"- **Total Master Clusters**: **{len(master_rows)}** "
-        f"(bidirectional arms split: **{n_bi_split}/{n_bi_total}**; "
+        f"(Tier 1 WT total={len(t1a_final) + len(t1b_final)}; "
+        f"bidirectional arms split: **{n_bi_split}/{n_bi_total}**; "
         f"endogenous *Masc* locus `{MASC_LOCUS[0]}:{MASC_LOCUS[1]}-{MASC_LOCUS[2]}` overlap: **{n_masc}**).",
         "",
         "## 3. Exported Quantification References",
@@ -993,18 +1088,22 @@ def build_master_clusters(
     summary_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     LOGGER.info(
-        "Built Master Reference: Tier1=%d (%d bp), Tier2=%d (%d bp), bi split=%d/%d -> %s",
-        len(tier1_merged),
-        total_bp_t1,
-        len(tier2_merged),
+        "Built Master Reference: Tier1A=%d (%d bp), Tier1B=%d (%d bp), Tier2=%d (%d bp), bi split=%d/%d -> %s",
+        len(t1a_final),
+        total_bp_t1a,
+        len(t1b_final),
+        total_bp_t1b,
+        len(t2_final),
         total_bp_t2,
         n_bi_split,
         n_bi_total,
         out_data_dir,
     )
     return {
-        "n_tier1": len(tier1_merged),
-        "n_tier2": len(tier2_merged),
+        "n_tier1": len(t1a_final) + len(t1b_final),
+        "n_tier1a": len(t1a_final),
+        "n_tier1b": len(t1b_final),
+        "n_tier2": len(t2_final),
         "n_master_total": len(master_rows),
         "n_stranded_features": n_stranded,
         "n_unstranded_loci": n_unstranded,
@@ -1049,11 +1148,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ko-min-1u-or-10a", type=float, default=50.0)
     parser.add_argument("--ko-min-24-31", type=float, default=75.0)
     parser.add_argument(
+        "--high-sens-true-wts",
+        default=",".join(HIGH_SENS_TRUE_WTS),
+        help="Comma-separated high-sensitivity true WT replicate names for Tier1B classification.",
+    )
+    parser.add_argument(
+        "--m3-endogenous-wts",
+        default=",".join(M3_ENDOGENOUS_WTS),
+        help="Comma-separated 3M endogenous unedited WT sample names for Tier1B classification.",
+    )
+    parser.add_argument(
+        "--e1-quasi-wts",
+        default=",".join(E1_QUASI_WTS),
+        help="Comma-separated 1E low-editing quasi-WT sample names for Tier1B classification.",
+    )
+    parser.add_argument(
         "--allow-partial-samples",
         action="store_true",
         help="Allow building a preliminary reference when some KO samples are still pending.",
     )
     return parser
+
+
+def _split_csv_arg(raw: str) -> tuple[str, ...]:
+    return tuple(s.strip() for s in raw.split(",") if s.strip())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1076,6 +1194,9 @@ def main(argv: list[str] | None = None) -> int:
         merge_distance=args.merge_distance,
         ko_min_1u_or_10a=args.ko_min_1u_or_10a,
         ko_min_24_31=args.ko_min_24_31,
+        high_sens_true_wts=_split_csv_arg(args.high_sens_true_wts),
+        m3_endogenous_wts=_split_csv_arg(args.m3_endogenous_wts),
+        e1_quasi_wts=_split_csv_arg(args.e1_quasi_wts),
         allow_partial_samples=args.allow_partial_samples,
     )
     return 0

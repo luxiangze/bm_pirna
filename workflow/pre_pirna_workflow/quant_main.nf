@@ -92,6 +92,7 @@ process INTEGRATE_PRECURSOR_MATURE {
     path master_clusters_tsv
     path smrna_quant_files
     path rna_quant_files
+    path ko_indel_files
     val scripts_dir
     val pixi_bin
 
@@ -109,18 +110,29 @@ process INTEGRATE_PRECURSOR_MATURE {
     cp *.smrna_cluster_quant.tsv smrna_in/
     shopt -s nullglob
     rna_files=( *.rna_cluster_quant.tsv )
+    indel_files=( *.tsv )
     shopt -u nullglob
+
     rna_flag=""
     if [[ \${#rna_files[@]} -gt 0 ]]; then
         cp "\${rna_files[@]}" rna_in/
         rna_flag="--rna-quant-dir rna_in"
     fi
 
+    indel_flag=""
+    for f in "\${indel_files[@]}"; do
+        if [[ "\${f}" == "rnaseq_grna_indel_by_sample.tsv" ]]; then
+            indel_flag="--ko-indel-tsv \${f}"
+            break
+        fi
+    done
+
     python3 '${scripts_dir}/integrate_precursor_mature.py' \
         --manifest '${manifest_tsv}' \
         --master-clusters-tsv '${master_clusters_tsv}' \
         --smrna-quant-dir smrna_in \
         \${rna_flag} \
+        \${indel_flag} \
         --out-data-dir data \
         --out-fig-dir figures \
         --precursor-lfc-thresh '${params.precursor_lfc_thresh}' \
@@ -164,11 +176,27 @@ workflow {
     def mapDirs = params.weighted_map_dirs.toString().split(',').collect { it.trim() }.findAll { it }
     def statsDirs = params.mapping_stats_dirs.toString().split(',').collect { it.trim() }.findAll { it }
     def rnaStarDir = resolvePath(params.rna_star_dir.toString())
+    def rnaBamManifest = params.rna_bam_manifest ? resolvePath(params.rna_bam_manifest.toString()) : null
+    def precomputedDir = params.precomputed_rna_quant_dir ? resolvePath(params.precomputed_rna_quant_dir.toString()) : null
+    def koIndelPath = params.ko_indel_tsv ? resolvePath(params.ko_indel_tsv.toString()) : null
     def allowPartial = (params.allow_partial.toString().trim().toLowerCase() in ['true', '1', 'yes'])
+
+    // Index explicit BAM + STAR log pairs when rna_bam_manifest exists
+    def bamManifestMap = [:]
+    if (rnaBamManifest != null && rnaBamManifest.exists()) {
+        rnaBamManifest.splitCsv(header: true, sep: '\t', strip: true).each { brow ->
+            def bsid = brow.sample_id?.toString()?.trim()
+            if (bsid) {
+                bamManifestMap[bsid] = brow
+            }
+        }
+        log.info("Loaded ${bamManifestMap.size()} pre-mapped BAM entries from ${rnaBamManifest}")
+    }
 
     def rows = manifestPath.splitCsv(header: true, sep: '\t', strip: true)
     def smrnaRecords = []
     def rnaRecords = []
+    def precomputedFiles = []
 
     rows.each { row ->
         def sid = row.sample_id?.toString()?.trim()
@@ -184,39 +212,67 @@ workflow {
             error("Missing weighted map or mapping_stats for smRNA sample ${sid}")
         }
 
-        if (rnaStarDir != null) {
+        // Check precomputed RNA quant TSV first (e.g., 6 RustFS-aligned samples)
+        def preFile = precomputedDir != null ? file("${precomputedDir}/${sid}.rna_cluster_quant.tsv") : null
+        if (preFile != null && preFile.exists() && preFile.size() > 0) {
+            precomputedFiles << preFile
+        } else if (bamManifestMap.containsKey(sid)) {
+            def rec = bamManifestMap[sid]
+            def bFile = file(rec.bam_path.toString().trim())
+            def lFile = file(rec.star_log_path.toString().trim())
+            if (bFile.exists() && lFile.exists()) {
+                rnaRecords << tuple(sid, rec.rna_sample.toString().trim(), bFile, lFile)
+            } else if (!allowPartial) {
+                error("Missing BAM or STAR log listed in rna_bam_manifest for ${sid}: ${bFile}, ${lFile}")
+            }
+        } else if (rnaStarDir != null) {
             def bamFile = file("${rnaStarDir}/${rnaSample}/Aligned.out.bam")
             def starLog = file("${rnaStarDir}/${rnaSample}/Log.final.out")
             if (bamFile.exists() && starLog.exists()) {
                 rnaRecords << tuple(sid, rnaSample, bamFile, starLog)
             } else if (!allowPartial) {
-                error("Missing RNA STAR BAM or Log.final.out for ${sid} (${rnaSample})")
+                error("Missing RNA STAR BAM/Log.final.out and no precomputed quant for ${sid} (${rnaSample})")
             }
+        } else if (!allowPartial) {
+            error("No RNA source configured for ${sid}")
         }
     }
 
     if (smrnaRecords.isEmpty()) {
         error("No smRNA samples matched across weighted_map_dirs=${mapDirs}")
     }
-    log.info("Stage 4 quantification inputs: smRNA=${smrnaRecords.size()} samples, RNA=${rnaRecords.size()} samples (allow_partial=${allowPartial})")
+    def totalRnaMatched = rnaRecords.size() + precomputedFiles.size()
+    if (!allowPartial && (smrnaRecords.size() != rows.size() || totalRnaMatched != rows.size())) {
+        error("Strict cohort check failed: smRNA=${smrnaRecords.size()}/${rows.size()}, RNA=${totalRnaMatched}/${rows.size()}")
+    }
+    log.info("Stage 4 quantification inputs: smRNA=${smrnaRecords.size()}, RNA_BAMs=${rnaRecords.size()}, RNA_precomputed=${precomputedFiles.size()}, total_RNA=${totalRnaMatched} (allow_partial=${allowPartial})")
 
     def scriptsDir = "${projectDir}/scripts"
     def pixiBin = params.pixi_bin ? params.pixi_bin.toString() : ''
 
     QUANTIFY_SMRNA_CLUSTERS(channel.fromList(smrnaRecords), strandedGtf, scriptsDir, pixiBin)
 
-    if (!rnaRecords.isEmpty()) {
+    def rnaQuantCh
+    if (!rnaRecords.isEmpty() && !precomputedFiles.isEmpty()) {
         QUANTIFY_RNA_CLUSTERS(channel.fromList(rnaRecords), unstrandedGtf, scriptsDir, pixiBin)
-        rna_collected_ch = QUANTIFY_RNA_CLUSTERS.out.quant_tsv.collect()
+        rnaQuantCh = QUANTIFY_RNA_CLUSTERS.out.quant_tsv.mix(channel.fromList(precomputedFiles)).collect()
+    } else if (!rnaRecords.isEmpty()) {
+        QUANTIFY_RNA_CLUSTERS(channel.fromList(rnaRecords), unstrandedGtf, scriptsDir, pixiBin)
+        rnaQuantCh = QUANTIFY_RNA_CLUSTERS.out.quant_tsv.collect()
+    } else if (!precomputedFiles.isEmpty()) {
+        rnaQuantCh = channel.fromList(precomputedFiles).collect()
     } else {
-        rna_collected_ch = channel.value([])
+        rnaQuantCh = channel.value([])
     }
+
+    def indelCh = (koIndelPath != null && koIndelPath.exists()) ? channel.value(koIndelPath) : channel.value([])
 
     INTEGRATE_PRECURSOR_MATURE(
         manifestPath,
         masterTsv,
         QUANTIFY_SMRNA_CLUSTERS.out.quant_tsv.collect(),
-        rna_collected_ch,
+        rnaQuantCh,
+        indelCh,
         scriptsDir,
         pixiBin
     )
